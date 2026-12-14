@@ -2031,6 +2031,8 @@ TEST(dg_cuda_disk_queue_auto) {
           },
           nullptr, false, 64, [](std::vector<uint8_t>& t) { sstest::dg_production_tiers(t); });
     if (!r.c) return;
+    r.capture(false);
+    r.capture(true);
     Tally k;
     for (int i = 0; i < 40; ++i) k.add(r.token(true, i % 2 == 0));
     CHECK_EQ(k.wrong + k.failed, 0);
