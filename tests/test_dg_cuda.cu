@@ -1769,13 +1769,14 @@ void scored_cases(const std::string& t, bool defer, const std::function<void(ss_
     o.dg_wb_defer = defer ? 1 : 0;
     if (extra) extra(o);
   };
-  auto sane = [](const ss_dg_stats& x, uint32_t G) {
+  auto sane = [](const ss_dg_stats& x, uint32_t G, uint32_t forced_mru) {
     CHECK_EQ(x.score_fallbacks, 0ull);
     // The bounded selector skips boundaries needing no victims (ss.h, score_layers).
     CHECK(x.score_layers > 0 && x.score_layers <= x.tokens * G);
     CHECK_EQ(x.score_layers % G, 0ull);
     CHECK(x.score_candidates > 0);
-    CHECK_EQ(x.scored_victims, x.evicted);
+    // The pressure hook adds MRU victims after scored selection.
+    CHECK_EQ(x.scored_victims + forced_mru * x.tokens, x.evicted);
   };
   {
     Rig r(t + "-main", 16, 8, 8, 10000, true, tweak);
@@ -1794,7 +1795,7 @@ void scored_cases(const std::string& t, bool defer, const std::function<void(ss_
       for (int u = 0; u < r.m.U; u += 9) CHECK_OK(ss_check_unit(r.c, L, u));
     const ss_dg_stats x = r.stats();
     print((t + " main").c_str(), x);
-    sane(x, uint32_t(r.m.G));
+    sane(x, uint32_t(r.m.G), 0);
     CHECK(x.evicted > 0 && x.scored_victims > 0);
     if (defer) CHECK_EQ(x.wb_deferred, x.evicted);
     char* js = nullptr;
@@ -1820,7 +1821,7 @@ void scored_cases(const std::string& t, bool defer, const std::function<void(ss_
       for (int u = 0; u < r.m.U; u += 5) CHECK_OK(ss_check_unit(r.c, L, u));
     const ss_dg_stats x = r.stats();
     print((t + " pressure").c_str(), x);
-    sane(x, uint32_t(r.m.G));
+    sane(x, uint32_t(r.m.G), 6);
     CHECK(x.bank_serves > 0);
     CHECK(x.resurrected > 0);
   }
@@ -1840,7 +1841,7 @@ void scored_cases(const std::string& t, bool defer, const std::function<void(ss_
     CHECK_EQ(k.wrong + k.failed, 0);
     const ss_dg_stats x = r.stats();
     print((t + " global spares").c_str(), x);
-    sane(x, uint32_t(r.m.G));
+    sane(x, uint32_t(r.m.G), 6);
     CHECK(x.evict_short > 0 || x.evicted > 0);
   }
 }
