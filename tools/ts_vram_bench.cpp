@@ -87,6 +87,12 @@ uint64_t u64_arg(const std::string& name, const char* s) {
   return uint64_t(v);
 }
 
+uint32_t u32_arg(const std::string& name, const char* s) {
+  const uint64_t v = u64_arg(name, s);
+  if (v > UINT32_MAX) usage_error(name + " exceeds uint32_t");
+  return uint32_t(v);
+}
+
 Args parse_args(int argc, char** argv) {
   Args a;
   for (int i = 1; i < argc; ++i) {
@@ -97,7 +103,7 @@ Args parse_args(int argc, char** argv) {
     };
     if (k == "--file") a.file = next();
     else if (k == "--weight-dirs") a.weight_dirs = next();
-    else if (k == "--drive-readers") a.drive_readers = uint32_t(u64_arg(k, next()));
+    else if (k == "--drive-readers") a.drive_readers = u32_arg(k, next());
     else if (k == "--verify") {
       const std::string v = next();
       if (v == "cached") a.verify = SS_MFILE_VERIFY_CACHED;
@@ -112,11 +118,11 @@ Args parse_args(int argc, char** argv) {
     else if (k == "--span-offset") a.span_offset = u64_arg(k, next());
     else if (k == "--span-bytes") a.span_bytes = u64_arg(k, next());
     else if (k == "--seed") a.seed = u64_arg(k, next());
-    else if (k == "--depth") a.depth = uint32_t(u64_arg(k, next()));
+    else if (k == "--depth") a.depth = u32_arg(k, next());
     else if (k == "--batch") a.batch = true;
     else if (k == "--mode") a.mode = next();
     else if (k == "--pinned") a.pinned = true;
-    else if (k == "--ring") a.ring = uint32_t(u64_arg(k, next()));
+    else if (k == "--ring") a.ring = u32_arg(k, next());
     else if (k == "--device-uuid") a.device_uuid = next();
     else if (k == "--check") a.check = u64_arg(k, next());
     else if (k == "--json") a.json = next();
@@ -497,6 +503,7 @@ void run_ring(ss_mfile* f, const Args& a, const std::vector<Unit>& units, uint64
       fail(e.what());
     }
   });
+  std::atomic<size_t> next{0};  // captured by reference until all issuers join
   std::vector<std::thread> issuers;
   if (!read) {
     issuers.emplace_back([&] {
@@ -538,7 +545,6 @@ void run_ring(ss_mfile* f, const Args& a, const std::vector<Unit>& units, uint64
       }
     });
   } else {
-    std::atomic<size_t> next{0};
     for (uint32_t w = 0; w < a.depth; ++w) {
       issuers.emplace_back([&] {
         try {
@@ -639,6 +645,8 @@ int bench_main(int argc, char** argv) {
     const std::vector<Unit> units = make_units(a, ss_mfile_size(f));
     uint64_t slot_bytes = 0;
     for (const Unit& u : units) slot_bytes = std::max(slot_bytes, u.bytes);
+    const uint32_t slots = a.mode == "read" ? a.depth : a.ring;
+    if (slot_bytes > (SIZE_MAX - kAlign) / slots) throw std::runtime_error("host ring size overflow");
     const std::vector<uint64_t> samples = sample_units(units.size(), a.check);
     std::vector<int64_t> sample_of(units.size(), -1);
     std::vector<std::vector<char>> kept;

@@ -190,6 +190,8 @@ TEST(read_bench_usage) {
   CHECK_EQ(bench({"--mode", "bogus"}, nullptr), 2);
   CHECK_EQ(bench({"--unit-bytes", "1000"}, nullptr), 2);
   CHECK_EQ(bench({"--depth", "0"}, nullptr), 2);
+  for (const char* flag : {"--depth", "--ring", "--drive-readers"})
+    CHECK_EQ(bench({flag, "4294967297"}, nullptr), 2);
 #if !defined(TS_VRAM_CUDA)
   CHECK_EQ(bench({"--mode", "read+h2d"}, nullptr), 2);
 #endif
