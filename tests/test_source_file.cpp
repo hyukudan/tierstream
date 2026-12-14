@@ -158,6 +158,23 @@ Bytes read_all(ss_ctx* c, const sstest::Fixture& fx) {
 }
 }
 
+TEST(source_scattered_bounds) {
+  SourceFixture fx("source-bounds");
+  ts::RawFile f((fx.dir / "experts.bin").u8string(), false);
+  char bytes[8]{};
+  for (uint64_t off : {f.size() - 1, uint64_t(UINT64_MAX)}) {
+    ts::RawFile::Piece pieces[] = {{bytes, 0, 4}, {bytes + 4, off, 4}};
+    bool failed = false;
+    try {
+      f.read_many(pieces, 2);
+    } catch (const ts::Error& e) {
+      failed = e.status() == SS_E_IO;
+    }
+    CHECK(failed);
+    f.read_many(pieces, 1);
+  }
+}
+
 TEST(source_default_never_constructs_session) {
   SourceFixture fx("source-default");
   StripeDir stripe(fx.dir);

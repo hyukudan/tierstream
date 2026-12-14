@@ -436,7 +436,7 @@ void RawFile::read_many(const Piece* reads, uint32_t n) const {
   for (const Event& e : events) require(e.h != nullptr, SS_E_IO, "read event: error " + std::to_string(GetLastError()));
   DWORD error = 0;  // the first failure, reported once every issued read has completed
   uint64_t error_at = 0;
-  for (uint32_t first = 0; first < n && !error; first += kMaxSplit) {
+  for (uint32_t first = 0; first < n && !error;) {
     OVERLAPPED ov[kMaxSplit];
     bool issued[kMaxSplit] = {};
     const uint32_t count = std::min<uint32_t>(kMaxSplit, n - first);
@@ -453,7 +453,7 @@ void RawFile::read_many(const Piece* reads, uint32_t n) const {
         }
         continue;
       }
-      if (r.bytes > 0xFFFFFFFFull || r.offset + r.bytes > size_) {
+      if (r.bytes > 0xFFFFFFFFull || r.offset > size_ || r.bytes > size_ - r.offset) {
         if (!error) {
           error = ERROR_INVALID_PARAMETER;
           error_at = r.offset;
@@ -484,6 +484,7 @@ void RawFile::read_many(const Piece* reads, uint32_t n) const {
         error_at = reads[first + i].offset;
       }
     }
+    first += count;
   }
   if (error) fail(SS_E_IO, "read " + path_ + " at " + std::to_string(error_at) + ": error " + std::to_string(error));
 }
@@ -664,18 +665,20 @@ uint64_t RawFile::read_split(void* dst, uint64_t n, uint64_t offset, uint64_t pa
 
 void RawFile::read_many(const Piece* reads, uint32_t n) const {
   // positional reads in order (no overlapped handle here); the same all-or-throw contract
-  uint64_t error_at = UINT64_MAX;
+  bool failed = false;
+  uint64_t error_at = 0;
   for (uint32_t i = 0; i < n; ++i) {
     const Piece& r = reads[i];
-    if (test_fail_piece_hit()) {
-      if (error_at == UINT64_MAX) error_at = r.offset;
-      continue;
+    const bool injected = test_fail_piece_hit();
+    if (failed) continue;
+    if (injected || r.offset > size_ || r.bytes > size_ - r.offset ||
+        read(r.dst, r.bytes, r.offset) != r.bytes) {
+      failed = true;
+      error_at = r.offset;
     }
-    if (error_at != UINT64_MAX) continue;
-    if (read(r.dst, r.bytes, r.offset) != r.bytes) error_at = r.offset;
   }
   note_in_flight(n ? 1u : 0u);
-  if (error_at != UINT64_MAX) fail(SS_E_IO, "read " + path_ + " at " + std::to_string(error_at) + ": short or failed");
+  if (failed) fail(SS_E_IO, "read " + path_ + " at " + std::to_string(error_at) + ": short or failed");
 }
 
 FileIdentity identity_of(const std::string& path) {
