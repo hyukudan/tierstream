@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "check.hpp"
+#include "../recipes/ds41_rtx6000.hpp"
 #include "dg_fixture.hpp"
 #include "dg_score.hpp"
 #include "strix_stream/ss.h"
@@ -655,4 +656,51 @@ TEST(dg_landing_abi_cpu) {
 #ifndef SS_DG_LANDING_YIELD
 #error "SS_DG_LANDING_YIELD"
 #endif
+}
+
+TEST(dg_ds41_rtx6000_profile) {
+  using ds41::GiB;
+  std::vector<uint32_t> hot(15360);
+  for (uint32_t i = 0; i < 15360; ++i) hot[i] = 15359 - i;
+  for (uint64_t total : {272u, 199u, 174u, 206u, 269u}) {
+    Case k;
+    const std::string format = total == 269 ? "x-ds41-mxfp4-e8m0" : total == 272 ? "MXFP4" : total == 199 ? "EXL3" :
+                               total == 174 ? "x-rot-lut275" : "x-rot-lut325";
+    const uint64_t bytes = total == 269 ? 18800640 : (total * GiB / 15360 + 4095) / 4096 * 4096;
+    std::string js = R"({"schema":"strix-stream/desc-v1","engine":"ds41","unit_align":256,"sources":[{"path":"experts.bin","align":4096}],"layers":[)";
+    for (int l = 0; l < 40; ++l) {
+      if (l) js += ",";
+      js += R"({"index":)" + std::to_string(l) +
+            R"(,"kind":"moe","n_units":384,"top_k":6,"parts":[{"name":"expert","format":")" + format + R"(","offset":)" +
+            std::to_string(l * 384 * bytes) + R"(,"stride":)" + std::to_string(bytes) +
+            R"(,"bytes":)" + std::to_string(bytes) + "}]}";
+    }
+    js += "]}";
+    CHECK_OK(ss_desc_from_json(js.data(), js.size(), &k.d));
+    auto plan = [&](uint64_t v, uint64_t h) { return ds41::plan(k.d, v, h, hot, k.b, k.o, &k.p); };
+    CHECK(plan(GiB, 48 * GiB) == SS_E_CAPACITY);
+    CHECK(plan(90 * GiB, 20 * GiB) == SS_E_CAPACITY);
+    hot.back() = 1;
+    CHECK(plan(90 * GiB, 48 * GiB) == SS_E_INVALID);
+    hot.back() = 15360;
+    CHECK(plan(90 * GiB, 48 * GiB) == SS_E_INVALID);
+    hot.back() = 0;
+    CHECK_OK(plan(50 * GiB, 32 * GiB));
+    CHECK_EQ(k.b.device_bytes, 50 * GiB);
+    CHECK_EQ(k.b.host_pinned_bytes, 12 * GiB);
+    ss_plan_free(k.p);
+    k.p = nullptr;
+    CHECK_OK(plan(90 * GiB, 48 * GiB));
+    if (!k.p) continue;
+    ss_plan_totals t{};
+    ss_plan_get_totals(k.p, &t);
+    CHECK_EQ(t.n_resident, (76 * GiB - (1ull << 20)) / bytes - 93);
+    CHECK(t.n_pinned && t.n_disk && t.peak_device_bytes <= 76 * GiB);
+    CHECK(ss_plan_unit_tier(k.p, 39, 383) == SS_TIER_RESIDENT);
+    CHECK(ss_plan_unit_tier(k.p, 0, 0) == SS_TIER_DISK);
+    CHECK(k.o.backend == SS_BACKEND_CUDA);
+    k.o.backend = SS_BACKEND_CPU;  // exercise all layout checks without allocating the model
+    const auto st = ss_open(k.d, &k.b, k.p, &k.o, &k.c);
+    expect({st, ss_last_error()}, SS_E_UNSUPPORTED, "needs the CUDA backend");
+  }
 }
