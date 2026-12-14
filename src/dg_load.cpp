@@ -336,6 +336,22 @@ DgLoadStats dg_load_pipeline(const Desc& d, const std::vector<DgLoadUnit>& input
   return stats;
 }
 
+// Do not split a complete stripe chunk below the granularity of its read-time hash.
+// Partial chunks and plain files retain the requested parallelism.
+static void append_subreads(std::vector<RawFile::Piece>& pieces, const SourceFile& f, char* out,
+                            uint64_t off, uint64_t n, uint64_t subread) {
+  const uint64_t grid = f.piece_grid(), verify = f.verify_grid();
+  for (uint64_t at = 0; at < n;) {
+    const uint64_t pos = off + at;
+    uint64_t len = std::min(subread, n - at);
+    if (grid) len = std::min(len, grid - pos % grid);
+    if (verify && pos % verify == 0 && n - at >= std::min(verify, f.size() - pos))
+      len = std::min(verify, n - at);
+    pieces.push_back({out + at, pos, len});
+    at += len;
+  }
+}
+
 void dg_read_unit(const Desc& d, const std::vector<std::unique_ptr<SourceFile>>& files, int layer, int unit,
                   void* dst, void* bounce, uint64_t bounce_bytes, bool hash, uint64_t* digest, DgLoadStats* stats,
                   bool parallel, uint64_t subread) {
@@ -350,7 +366,7 @@ void dg_read_unit(const Desc& d, const std::vector<std::unique_ptr<SourceFile>>&
   struct Batch { MFile* file; std::vector<ss_mfile_io> ios; std::vector<size_t> parts; };
   std::vector<Batch> batches;
   std::vector<uint8_t> batched(l.parts.size(), 0);
-  for (size_t i = 0; parallel && i < l.parts.size(); ++i) {
+  for (size_t i = 0; parallel && !subread && i < l.parts.size(); ++i) {
     const Part& part = l.parts[i];
     const SourceFile& f = *files[size_t(part.source)];
     MFile* m = f.session().get();
@@ -383,17 +399,9 @@ void dg_read_unit(const Desc& d, const std::vector<std::unique_ptr<SourceFile>>&
     }
     auto it = std::find_if(cuts.begin(), cuts.end(), [&](const Cut& c) { return c.file == &f; });
     if (it == cuts.end()) it = cuts.insert(cuts.end(), Cut{&f, {}});
-    // pieces of `subread` bytes from the part's start (aligned: subread is a multiple of 4 KiB), cut at the grid
-    const uint64_t grid = f.piece_grid();
-    for (uint64_t at = 0; at < part.bytes;) {
-      uint64_t len = std::min(subread, part.bytes - at);
-      if (grid) len = std::min(len, grid - (F + at) % grid);
-      it->pieces.push_back({out + at, F + at, len});
-      at += len;
-    }
+    append_subreads(it->pieces, f, out, F, part.bytes, subread);
     batched[i] = 2;
   }
-  if (subread) batches.clear();
   for (size_t i = 0; i < l.parts.size(); ++i) {
     const Part& part = l.parts[i];
     const SourceFile& f = *files[size_t(part.source)];
@@ -455,15 +463,8 @@ uint64_t dg_read_unit_chunk(const Desc& d, const std::vector<std::unique_ptr<Sou
     const uint64_t n = end - c.at, off = F + c.at;
     char* out = c.dst + c.done;
     if (subread && (!f.direct() || (off % al == 0 && n % al == 0 && uintptr_t(out) % al == 0))) {
-      // pieces of `subread` bytes from the chunk's start, cut at the grid, all in flight together
       std::vector<RawFile::Piece> pieces;
-      const uint64_t grid = f.piece_grid();
-      for (uint64_t at = 0; at < n;) {
-        uint64_t len = std::min(subread, n - at);
-        if (grid) len = std::min(len, grid - (off + at) % grid);
-        pieces.push_back({out + at, off + at, len});
-        at += len;
-      }
+      append_subreads(pieces, f, out, off, n, subread);
       f.read_pieces(pieces);
       if (stats) {
         stats->read_bytes += n;

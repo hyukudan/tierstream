@@ -115,7 +115,7 @@ DgLoadStats dg_load_pipeline(const Desc& d, const std::vector<DgLoadUnit>& units
 // buffers (nothing here is shared between calls but the open sources). parallel: the in-place parts of one
 // multi-location session (MFileSource) are issued as one MFile::preadv, so they run on the drives' pools together;
 // the bytes are the same. subread > 0 (DG_UNIT_SUBREAD_KIB): every in-place part, of any source, is cut into pieces
-// of subread bytes (never across a session's chunk), and all pieces of the unit on one source are in flight together
+// of subread bytes (complete chunks subject to verification stay whole), and all pieces of the unit on one source are in flight together
 // (SourceFile::read_pieces: overlapped reads on a file, one preadv on a session); 0 = one request per part. hash: the
 // xxh64 of the unit's bytes into digest (computed once every part landed, in part order).
 void dg_read_unit(const Desc& d, const std::vector<std::unique_ptr<SourceFile>>& files, int layer, int unit,
