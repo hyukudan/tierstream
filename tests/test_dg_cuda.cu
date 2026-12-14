@@ -1766,9 +1766,11 @@ void scored_cases(const std::string& t, bool defer, const std::function<void(ss_
   };
   auto sane = [](const ss_dg_stats& x, uint32_t G) {
     CHECK_EQ(x.score_fallbacks, 0ull);
-    CHECK_EQ(x.score_layers, x.tokens * G);
+    // The bounded selector skips boundaries needing no victims (ss.h, score_layers).
+    CHECK(x.score_layers > 0 && x.score_layers <= x.tokens * G);
+    CHECK_EQ(x.score_layers % G, 0ull);
     CHECK(x.score_candidates > 0);
-    CHECK(x.scored_victims <= x.evicted);
+    CHECK_EQ(x.scored_victims, x.evicted);
   };
   {
     Rig r(t + "-main", 16, 8, 8, 10000, true, tweak);
