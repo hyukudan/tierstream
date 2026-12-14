@@ -1649,9 +1649,14 @@ TEST(dg_cuda_winpf_poison_with_prior_in_flight) {
   std::printf("  prior copies queued behind the gate: %u\n", coming);
   CHECK(coming > 0);
   CHECK_OK(ss_test_dg_stop_service(r.c));
-  ss_status st = SS_OK;
+  // Reuse the last valid device inputs. On single-copy-engine boards the
+  // token helper's transfers can queue behind the very gate under test.
   const auto tt = std::chrono::steady_clock::now();
-  CHECK_EQ(r.token(true, true, &st), -1);
+  CHECK_OK(ss_begin(r.c, nullptr, 0));
+  CU(cudaGraphLaunch(r.graph[1], r.s));
+  (void)cudaStreamQuery(r.s);  // submit on WDDM
+  const ss_status st = ss_end(r.c);
+  CU(cudaStreamSynchronize(r.s));
   std::printf("  failed token: %.0f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tt).count());
   CHECK_EQ(int(st), int(SS_E_BACKEND));
   expect_poisoned(r);
