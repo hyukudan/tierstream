@@ -19,6 +19,7 @@
 #include "fixture.hpp"
 #include "mfile.hpp"
 #include "source_file.hpp"
+#include "sha256.hpp"
 #include "strix_stream/ss.h"
 
 namespace {
@@ -156,6 +157,26 @@ Bytes read_all(ss_ctx* c, const sstest::Fixture& fx) {
   CHECK_OK(ss_end(c));
   return out;
 }
+}
+
+TEST(source_hash_buffer_reuse) {
+  SourceFixture fx("source-hash");
+  const auto path = fx.dir / "hash.bin";
+  const std::string block(size_t(kChunk), 'a');
+  for (int count : {0, 1, 65}) {
+    ts::Sha256 expected;
+    std::ofstream out(path, std::ios::binary);
+    for (int i = 0; i < count; ++i) {
+      out.write(block.data(), std::streamsize(block.size()));
+      expected.update(block.data(), block.size());
+    }
+    if (count) {
+      out.write("end", 3);
+      expected.update("end", 3);
+    }
+    out.close();
+    CHECK_EQ(ts::sha256_file(path.u8string()), expected.hex());
+  }
 }
 
 TEST(source_scattered_bounds) {

@@ -722,8 +722,9 @@ std::string sha256_file(const std::string& path) { return sha256_of(RawFile(path
 
 std::string sha256_of(const RawFile& f) {
   const std::string& path = f.path();
-  // two buffers: the next piece is read while the current one is hashed
-  auto a = aligned_buffer(size_t(kHashPiece)), b = aligned_buffer(size_t(kHashPiece));
+  // read and update are synchronous. Reuse one buffer, sized to the aligned file for small inputs.
+  const uint64_t bytes = std::min(kHashPiece, f.size());
+  auto a = aligned_buffer(size_t(std::max<uint64_t>(4096, (bytes + 4095) / 4096 * 4096)));
   Sha256 h;
   const FileIdentity before = f.identity();
   for (uint64_t off = 0; off < f.size(); off += kHashPiece) {
@@ -731,7 +732,6 @@ std::string sha256_of(const RawFile& f) {
     uint64_t got = f.read(a.get(), (want + 4095) / 4096 * 4096, off);
     require(got >= want, SS_E_IO, "short read hashing " + path);
     h.update(a.get(), size_t(want));
-    std::swap(a, b);
   }
   require(f.identity() == before, SS_E_IO, path + " changed while it was hashed");
   return h.hex();
