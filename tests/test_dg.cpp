@@ -7005,6 +7005,89 @@ TEST(dg_hotpin_cold_scan_and_reuse) {
   }
 }
 
+// task-7545: mode 2, DG_HOTPIN, host promotions followed by a one-shot file scan.
+TEST(dg_hotpin_refills_pinned_capacity) {
+  for (uint32_t inclusive : {512u, 0u}) {
+    const auto disk = disk_flags(640, 8, 24);
+    const uint32_t spare = inclusive + 1;
+    ResRig r({640}, 8, 4, spare, true, &disk, 16, 3, inclusive, [](DgConfig& c) {
+      c.hotpin = c.scored_auto = c.clean_evict = c.file_backed = true;
+    });
+    r.t->set_eager(true);
+    auto step = [&](uint32_t id) {
+      r.core->begin_token(++r.seq);
+      serve_layer(r, 0, {0, id});
+      r.core->end_token({});
+      r.verify();
+      CHECK(r.v.what.empty());
+      CHECK_EQ(r.core->stats().wb_issued_bytes, 0u);
+      CHECK(r.core->slot_of(0) >= 0);
+    };
+    for (uint32_t k = 8; k < 24; ++k) step(k);
+    CHECK(r.core->stats().inclusive_kept > 0);
+    CHECK(r.core->stats().inclusive_drops > 0);
+    CHECK(r.core->stats().clean_drops > 0);
+    const auto table = r.core->table();
+    const auto hosts = r.core->host_order();
+    const uint32_t available = r.core->free_blocks() + r.core->backed_units();
+    for (uint32_t i = 0; i < available + 32; ++i) {
+      step(24 + i);
+      CHECK_EQ(r.core->free_blocks(), spare > i ? spare - i - 1 : 0u);
+      if (i < available) CHECK(r.core->block_of(24 + i) >= 0);
+      else CHECK_EQ(r.core->file_units(), 640u - 8 - 16 - spare);
+    }
+    CHECK(r.core->table() == table);
+    for (auto k : hosts) CHECK(r.core->home(k) == DgCore::Home::Host);
+    CHECK_EQ(r.core->stats().disk_drops, 0u);
+    CHECK_EQ(r.core->stats().cold_bypass, 32u);
+  }
+}
+
+// The capped policy actually releases a promoted source at inclusive=0.
+// A later file read must reuse that block even with no initial spares.
+TEST(dg_hotpin_refills_released_source) {
+  const auto disk = disk_flags(32, 8, 12);
+  ResRig r({32}, 8, 4, 0, true, &disk, 4, 3, 0, [](DgConfig& c) {
+    c.hotpin = c.scored_auto = c.clean_evict = true;
+  });
+  r.t->set_eager(true);
+  const auto source = r.core->block_of(8);
+  for (uint32_t id : {8u, 12u}) {
+    r.core->begin_token(++r.seq);
+    serve_layer(r, 0, {0, id});
+    r.core->end_token({});
+    r.verify();
+    CHECK(r.v.what.empty());
+    CHECK_EQ(r.core->free_blocks(), id == 8 ? 1u : 0u);
+  }
+  CHECK_EQ(r.core->block_of(12), source);
+  CHECK_EQ(r.core->file_units(), 20u);
+  CHECK_EQ(r.core->stats().wb_issued_bytes, 0u);
+}
+
+TEST(dg_hotpin_first_touch_landing) {
+  const auto disk = land_disk();
+  ResRig r({24, 24, 24}, 24, 8, 1, true, &disk, 4, 3, 0, [](DgConfig& c) {
+    land_tweak(4)(c);
+    c.hotpin = c.scored_auto = c.clean_evict = c.file_backed = true;
+  });
+  r.t->set_eager(true);
+  r.core->begin_token(++r.seq);
+  serve_layer(r, 0, {0});
+  const uint32_t prediction = 5;
+  r.t->idle = true;
+  r.core->serve_prediction(1, &prediction, 1);
+  serve_layer(r, 1, {5});
+  serve_layer(r, 2, {1});
+  r.core->end_token({});
+  r.verify();
+  CHECK(r.v.what.empty());
+  CHECK_EQ(r.core->stats().landing_promoted, 1u);
+  CHECK_EQ(r.core->free_blocks(), 0u);
+  CHECK(r.core->home(29) == DgCore::Home::Host);
+  CHECK_EQ(r.core->stats().wb_issued_bytes, 0u);
+}
+
 TEST(dg_file_backed_demand_warms_both_sources) {
   const auto disk = land_disk();
   ResRig r({24, 24, 24}, 24, 8, 0, false, &disk, 4, 3, 0u, [](DgConfig& c) {

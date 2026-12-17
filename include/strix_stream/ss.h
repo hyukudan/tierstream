@@ -901,6 +901,7 @@ typedef struct ss_dg_stats {
   uint64_t disk_depth_changes, disk_depth_calibrations;
   /* DG_HOTPIN (default on for scored file tiers). Demand-only admission counters. */
   uint64_t cold_bypass, ram_promotions, hot_protected_skips;
+  uint64_t free_host_blocks;  /* unused pinned home blocks at the last fold, excluding staging and landing */
 } ss_dg_stats;
 SS_API ss_status ss_stats_dg_sized(const ss_ctx* c, ss_dg_stats* out, uint32_t size);
 static inline ss_status ss_stats_dg(const ss_ctx* c, ss_dg_stats* out) {

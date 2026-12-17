@@ -684,8 +684,9 @@ uint32_t DgCore::frequency(uint32_t k) const {
 // Reserve the final pinned destination before submitting I/O. Prefer redundant
 // backing over a unique warm home. Compare against the least frequent host,
 // breaking ties in LRU order. A failed read returns the block via undo_pending.
-int32_t DgCore::promote_block(uint32_t k) {
-  if (!c_.home_blocks) return -1;
+int32_t DgCore::promote_block(uint32_t prior) {
+  // Hotpin discards unbacked victims without D2H. Outstanding writes
+  // already own their blocks, so even spare blocks can take demand reads.
   if (free_blocks_.empty() && backed_) {
     for (uint32_t v = tail_; v != kNone; v = e_[v].prev) {
       auto& x = e_[v];
@@ -698,12 +699,14 @@ int32_t DgCore::promote_block(uint32_t k) {
     }
   }
   if (free_blocks_.empty()) {
+    // Only a unique RAM home needs protection from a one-shot scan.
+    if (!prior || !c_.home_blocks) return -1;
     uint32_t victim = kNone;
     for (uint32_t v = htail_; v != kNone; v = e_[v].hprev) {
       if (victim == kNone || frequency(v) < frequency(victim)) victim = v;
       if (!frequency(victim)) break;
     }
-    if (victim == kNone || 4 * std::min(15u, frequency(k) + 1) <= 5 * frequency(victim)) return -1;
+    if (victim == kNone || 4 * std::min(15u, prior + 1) <= 5 * frequency(victim)) return -1;
     auto& x = e_[victim];
     hunlink(victim);
     free_blocks_.push_back(x.block);
@@ -1342,8 +1345,8 @@ bool DgCore::fetch_impl(uint32_t g, uint32_t unit, bool prefetch, bool budgeted)
   const bool disk = x.home == Home::File || x.home == Home::Landed;
   if (filter && prefetch && (disk || pressure)) return false;
   const uint32_t prior = filter ? frequency(k) : 0;
-  // First touch bypasses both tiers. With a RAM tier the second touch
-  // competes for RAM first. UMA can compete for persistence immediately.
+  // Bank routing protects persistent VRAM independently of RAM admission.
+  // Even the first touch can leave a RAM home when the bank releases it.
   const bool bypass = filter && disk && (!prior || (c_.home_blocks && prior == 1));
   const bool transient = c_.no_admit || (!filter && guard && pressure &&
       (!x.demand_epoch || epoch_ - x.demand_epoch >= 128));
@@ -1351,7 +1354,6 @@ bool DgCore::fetch_impl(uint32_t g, uint32_t unit, bool prefetch, bool budgeted)
     slot = take_bank_slot(g);
     bank = slot >= 0;
     ++st_.hot_protected_skips;
-    if (!prior) ++st_.cold_bypass;
   }
   if (transient) {  // a demand (prefetches return above): a bank slot, released at the boundary, its home unchanged
     slot = take_bank_slot(g);
@@ -1412,7 +1414,7 @@ bool DgCore::fetch_impl(uint32_t g, uint32_t unit, bool prefetch, bool budgeted)
       }
       const bool warm = !guard || (x.demand_epoch && epoch_ - x.demand_epoch < 512);
       if (filter) {
-        if (prior) stage = promote_block(k);
+        stage = promote_block(prior);
       } else {
         stage = bank && warm ? keep_block() : -1;  // dg_bank_keep: into its RAM home (no staging buffer), else staged
         if (stage < 0 && !prefetch) stage = warm_block();
@@ -1441,7 +1443,7 @@ bool DgCore::fetch_impl(uint32_t g, uint32_t unit, bool prefetch, bool budgeted)
     set_entry(k, slot);  // the mirror now (as a synchronous fetch), the device's entry with the copy
   } else if (x.home == Home::Landed) {  // its landing block is free again once this copy's event completed
     if (!prefetch) {
-      x.block = filter ? (prior ? promote_block(k) : -1) : warm_block();
+      x.block = filter ? promote_block(prior) : warm_block();
       if (filter && x.block >= 0) ++st_.ram_promotions;
       if (x.block >= 0) t_->h2h(land_block(x.land), x.block);
     }
@@ -1470,6 +1472,7 @@ bool DgCore::fetch_impl(uint32_t g, uint32_t unit, bool prefetch, bool budgeted)
     if (st_.tokens + 1 - x.keep_drop <= 8) ++st_.bank_keep_rereads;
     x.keep_drop = 0;
   }
+  if (bypass && !prior && x.block < 0) ++st_.cold_bypass;
   x.transient = bypass && !bank;  // multipart overflow into a spare
   x.slot = slot;
   x.via_prefetch = prefetch;

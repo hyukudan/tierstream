@@ -709,7 +709,7 @@ class DgCore {
   int32_t take_bank_slot(uint32_t g);
   bool hotpin() const { return c_.hotpin && c_.disk_tier && c_.scored && !c_.no_admit; }
   uint32_t frequency(uint32_t k) const;
-  int32_t promote_block(uint32_t k);
+  int32_t promote_block(uint32_t prior);
   int32_t warm_block();
   int32_t keep_block();  // dg_bank_keep: a bank file miss's block (-1: a staging buffer)
   void write_entry(DgTransport::Stream s, uint32_t k, int32_t v);

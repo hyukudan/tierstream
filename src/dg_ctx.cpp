@@ -1133,6 +1133,7 @@ class DeviceDgCtx final : public DgCtx {
     out->inclusive_drops = a.inclusive_drops;
     out->disk_units = fold_disk_units_;
     out->backed_units = fold_backed_units_;
+    out->free_host_blocks = fold_free_blocks_;
     out->resident_units = a.resident_units;
     out->resident_evicted = a.resident_evicted;
     out->resident_bytes = a.resident_bytes;
@@ -1619,6 +1620,7 @@ class DeviceDgCtx final : public DgCtx {
     if (x_.disk_tier || x_.I) {  // three-tier (SS_DG_DISK_TIER): only when on, so the two-tier document is unchanged
       Json tt = Json::object();
       const std::pair<const char*, uint64_t> tf[] = {
+          {"free_host_blocks", free_blocks},
           {"cold_bypass", s.cold_bypass},
           {"ram_promotions", s.ram_promotions},
           {"hot_protected_skips", s.hot_protected_skips},
