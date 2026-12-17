@@ -1,51 +1,31 @@
-// DeepSeek-V4.1-Flash-1214 / 1017, single-row decode. See ds41_rtx6000.md.
+// DeepSeek-V4.1-Flash-1214 / 1017. See ds41_rtx6000.md.
 #pragma once
-#include <algorithm>
-#include <vector>
-#include "tierstream/ts.h"
+#include "ds41_common.hpp"
 
 namespace ds41 {
-constexpr uint64_t GiB = 1ull << 30;
-
 // Pass free budgets AFTER engine allocations. The expert-only descriptor has
 // no fixed allocations. hot is a permutation of global keys, hottest first.
 inline ts_status plan(const ts_desc* d, uint64_t free_device, uint64_t free_host,
-                      const std::vector<uint32_t>& hot, ts_budget& b, ts_options& o, ts_plan** result) {
-  constexpr uint32_t layers = 40, experts = 384, keys = layers * experts;
-  if (!result) return TS_E_INVALID;
-  *result = nullptr;
-  if (!d || ts_desc_n_layers(d) != layers || hot.size() != keys) return TS_E_INVALID;
-  const uint64_t bytes = ts_desc_unit_bytes(d, 0);
-  if (!bytes || bytes > GiB) return TS_E_INVALID;
-  for (int l = 0; l < int(layers); ++l)
-    if (ts_desc_layer_units(d, l) != experts || ts_desc_unit_bytes(d, l) != bytes) return TS_E_INVALID;
-  std::vector<uint8_t> tiers(keys, 255);
-  for (uint32_t k : hot) {
-    if (k >= keys || tiers[k] != 255) return TS_E_INVALID;
-    tiers[k] = TS_TIER_DISK;
-  }
+                      const std::vector<uint32_t>& hot, ts_budget& b, ts_options& o, ts_plan** result,
+                      uint32_t max_rows = 1, const ts_devprof* profile = nullptr) {
+  std::vector<uint8_t> tiers;
+  ts_status st = prepare(d, hot, max_rows, b, o, result, tiers);
+  if (st != TS_OK) return st;
   if (free_device <= 2 * GiB || free_host <= 20 * GiB) return TS_E_CAPACITY;
-  ts_budget_defaults(&b);
+  uint64_t cap = 68 * GiB;  // profiles/rtx-pro-6000-blackwell.json
+  if (profile) {
+    st = ts_devprof_limit(profile, "max_pinned_bytes", &cap);
+    if (st != TS_OK) return st;
+  }
   b.device_bytes = std::min(free_device, 78 * GiB);
-  b.margin_gib = 2;
-  b.margin_fraction = 0;
-  b.host_pinned_bytes = std::min(free_host - 20 * GiB, 24 * GiB);
+  b.host_pinned_bytes = std::min({free_host - 20 * GiB, cap, 68 * GiB});
   b.tier_mode = TS_TIER_MODE_EXCLUSIVE;
-  b.dynamic_slots_per_layer = 2;
   b.host_spare_units = 80;
-  b.ring_slots = 13;
-  ts_options_defaults(&o);
   o.backend = TS_BACKEND_CUDA;
-  o.device = 0;
-  o.forward_mode = TS_FORWARD_DEVICE_GATED;
-  o.pin_planned = 0;
-  o.fill_residents = 1;
-  o.direct_io = 1;
-  o.dg_max_ids = 6;
-  o.dg_disk_tier = 1;
-  o.dg_disk_queue = 4;
+  o.dg_disk_queue = TS_DG_DISK_QUEUE_AUTO;
   o.dg_disk_staging = 8;
 
+  const uint64_t bytes = ts_desc_unit_bytes(d, 0);
   ts_budget_in in;
   ts_budget_in_defaults(&in);
   in.keys = keys;
@@ -57,7 +37,7 @@ inline ts_status plan(const ts_desc* d, uint64_t free_device, uint64_t free_host
   in.vram_margin_bytes = 2 * GiB + (1ull << 20);
   in.ram_total_bytes = b.host_pinned_bytes;
   in.load_staging_bytes = GiB / 4;  // four default 64 MiB startup buffers
-  ts_status st = ts_budget_in_dg_library(&in, d, &o);
+  st = ts_budget_in_dg_library(&in, d, &o);
   if (st != TS_OK) return st;
   ts_budget_out out{};
   out.struct_size = sizeof out;

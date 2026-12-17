@@ -7,6 +7,7 @@
 
 #include "check.hpp"
 #include "../recipes/ds41_rtx6000.hpp"
+#include "../recipes/ds41_strix.hpp"
 #include "dg_fixture.hpp"
 #include "dg_score.hpp"
 #include "strix_stream/ss.h"
@@ -688,6 +689,38 @@ TEST(dg_ds41_rtx6000_profile) {
     CHECK_OK(plan(50 * GiB, 32 * GiB));
     CHECK_EQ(k.b.device_bytes, 50 * GiB);
     CHECK_EQ(k.b.host_pinned_bytes, 12 * GiB);
+    ss_plan_free(k.p);
+    k.p = nullptr;
+    CHECK(ds41::plan(k.d, 90 * GiB, 128 * GiB, hot, k.b, k.o, &k.p, 11) == SS_E_INVALID);
+    CHECK_OK(ds41::plan(k.d, 90 * GiB, 128 * GiB, hot, k.b, k.o, &k.p, 6));
+    CHECK_EQ(k.b.host_pinned_bytes, 68 * GiB);
+    CHECK_EQ(k.o.dg_disk_queue, SS_DG_DISK_QUEUE_AUTO);
+    CHECK_EQ(k.o.dg_max_ids, 36u);
+    CHECK_EQ(k.b.ring_slots, 73u);
+    ss_plan_free(k.p);
+    k.p = nullptr;
+    const std::string limits = R"({"schema":"strix/device-profile-v1","class":"rtx-pro-6000-blackwell",)"
+                               R"("limits":{"max_pinned_bytes":34359738368}})";
+    ts_devprof* profile = nullptr;
+    CHECK_OK(ts_devprof_from_json(limits.data(), limits.size(), &profile));
+    CHECK_OK(ds41::plan(k.d, 90 * GiB, 128 * GiB, hot, k.b, k.o, &k.p, 6, profile));
+    CHECK_EQ(k.b.host_pinned_bytes, 32 * GiB);
+    ts_devprof_free(profile);
+    ss_plan_free(k.p);
+    k.p = nullptr;
+    CHECK(ds41::plan_strix(k.d, 128 * GiB, hot, k.b, k.o, &k.p, 0) == SS_E_INVALID);
+    CHECK_OK(ds41::plan_strix(k.d, 128 * GiB, hot, k.b, k.o, &k.p, 6));
+    CHECK(k.o.backend == SS_BACKEND_HIP && k.b.tier_mode == SS_TIER_MODE_INCLUSIVE);
+    CHECK(k.o.policy == SS_POLICY_SCORED && k.o.dg_disk_prefetch && k.o.dg_disk_tier);
+    CHECK(k.o.dg_disk_queue == 8 && k.o.dg_max_ids == 36 && k.b.ring_slots == 73);
+    CHECK_EQ(k.b.host_pinned_bytes, 0u);
+    ss_plan_totals uma{};
+    ss_plan_get_totals(k.p, &uma);
+    CHECK(uma.n_resident && uma.n_disk && !uma.n_pinned);
+#ifndef TS_TEST_HAS_HIP
+    const auto hip = ss_open(k.d, &k.b, k.p, &k.o, &k.c);
+    expect({hip, ss_last_error()}, SS_E_UNSUPPORTED, "HIP backend");
+#endif
     ss_plan_free(k.p);
     k.p = nullptr;
     CHECK_OK(plan(90 * GiB, 48 * GiB));
