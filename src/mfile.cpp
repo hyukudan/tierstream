@@ -1,4 +1,7 @@
 #include "mfile.hpp"
+#include "tierstream/lease.hpp"
+#include <array>
+#include <queue>
 
 #include <algorithm>
 #include <cctype>
@@ -89,48 +92,135 @@ struct Buffer {
   }
 };
 
-class Pool {
+// A volume owns independent workers for each class. Even a non-preemptible
+// synchronous read on every hint worker leaves the whole demand lane free.
+class Pool : public std::enable_shared_from_this<Pool> {
+  struct PieceJob {
+    explicit PieceJob(std::function<void()> fn) : run(std::move(fn)) {}
+    std::packaged_task<void()> run;
+    bool queued = false, promoted = false, claimed = false;  // protected by the owning pool mutex
+  };
+  struct Task {
+    Clock::time_point deadline;
+    uint64_t order;
+    std::shared_ptr<PieceJob> job;
+    bool operator<(const Task& b) const {
+      return std::tie(deadline, order) > std::tie(b.deadline, b.order);
+    }
+  };
+  struct Lane {
+    std::priority_queue<Task> jobs;
+    std::condition_variable cv;
+    unsigned active = 0;
+    bool idle() const { return !active && jobs.empty(); }
+  };
  public:
   explicit Pool(uint32_t n) {
     try {
-      for (uint32_t i = 0; i < n; ++i) threads_.emplace_back([this] { worker(); });
+#ifdef _WIN32
+      start(demand_, std::max(n, 16u));
+#else
+      start(demand_, n);  // each worker has its own 32-SQE ring
+#endif
+      start(hint_, 8);
+      start(bg_, 2);
     } catch (...) { stop(); throw; }
   }
   ~Pool() { stop(); }
-  std::future<void> submit(std::function<void()> fn) {
-    auto task = std::make_shared<std::packaged_task<void()>>(std::move(fn));
-    auto future = task->get_future();
+  std::future<void> submit(std::function<void()> fn, ReadLease lease = current_read) {
+    auto job = std::make_shared<PieceJob>(std::move(fn));
+    auto future = job->run.get_future();
+    if (lease.promotion) {
+      // A promotion adds a demand heap reference to the same job. The
+      // original heap reference becomes inert once either lane claims it.
+      auto promote = [owner = weak_from_this(), piece = std::weak_ptr<PieceJob>(job)] {
+        auto pool = owner.lock();
+        auto pending = piece.lock();
+        if (pool && pending) {
+          std::lock_guard<std::mutex> lock(pool->mu_);
+          pending->promoted = true;
+          if (pending->queued && !pending->claimed) {
+            pool->demand_.jobs.push({Clock::now(), pool->order_++, pending});
+            pool->demand_.cv.notify_one();
+          }
+        }
+      };
+      if (!lease.promotion->subscribe(promote)) lease = {ReadClass::Demand, Clock::now()};
+    }
     {
       std::lock_guard<std::mutex> lock(mu_);
-      queue_.push_back([task] { (*task)(); });
+      if (job->promoted) lease = {ReadClass::Demand, Clock::now()};
+      auto& lane = lease.traffic == ReadClass::Demand ? demand_ :
+                   lease.traffic == ReadClass::Hint ? hint_ : bg_;
+      lane.jobs.push({lease.deadline, order_++, job});
+      job->queued = true;
+      lane.cv.notify_one();
     }
-    cv_.notify_one();
     return future;
   }
  private:
+  void start(Lane& lane, uint32_t n) {
+    for (uint32_t i = 0; i < n; ++i) threads_.emplace_back([this, &lane] { worker(lane); });
+  }
   void stop() {
     { std::lock_guard<std::mutex> lock(mu_); stopping_ = true; }
-    cv_.notify_all();
+    for (auto* lane : {&demand_, &hint_, &bg_}) lane->cv.notify_all();
     for (auto& t : threads_) if (t.joinable()) t.join();
   }
-  void worker() {
+  bool ready(const Lane& lane) const {
+    if (lane.jobs.empty()) return false;
+    if (&lane == &bg_) return demand_.idle() && hint_.idle();
+    if (&lane == &hint_) return demand_.idle() || (!slow_ && demand_.jobs.size() <= 4);
+    return true;
+  }
+  void sample(Clock::duration d) {
+    window_[samples_++] = d;
+    if (samples_ != window_.size()) return;
+    samples_ = 0;
+    std::sort(window_.begin(), window_.end());
+    auto p95 = window_[30];
+    if (baseline_ == Clock::duration::zero()) baseline_ = p95;
+    slow_ = p95 > baseline_ + baseline_ / 4;
+    if (!slow_) baseline_ += (p95 - baseline_) / 8;
+  }
+  void worker(Lane& lane) {
     for (;;) {
-      std::function<void()> fn;
+      Task task;
       {
         std::unique_lock<std::mutex> lock(mu_);
-        cv_.wait(lock, [&] { return stopping_ || !queue_.empty(); });
-        if (queue_.empty()) return;
-        fn = std::move(queue_.front());
-        queue_.pop_front();
+        lane.cv.wait(lock, [&] { return stopping_ || ready(lane); });
+        if (lane.jobs.empty()) return;
+        task = lane.jobs.top();
+        lane.jobs.pop();
+        if (task.job->claimed) {
+          wake_idle();
+          continue;
+        }
+        task.job->claimed = true;
+        ++lane.active;
       }
-      fn();
+      const auto begin = Clock::now();
+      task.job->run();
+      {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (&lane == &demand_) sample(Clock::now() - begin);
+        --lane.active;
+        wake_idle();
+      }
     }
   }
+  void wake_idle() {
+    if (ready(hint_)) hint_.cv.notify_all();
+    if (ready(bg_)) bg_.cv.notify_all();
+  }
   std::mutex mu_;
-  std::condition_variable cv_;
-  std::deque<std::function<void()>> queue_;
+  Lane demand_, hint_, bg_;
+  std::array<Clock::duration, 32> window_{};
+  Clock::duration baseline_{};
+  size_t samples_ = 0;
+  uint64_t order_ = 0;
   std::vector<std::thread> threads_;
-  bool stopping_ = false;
+  bool stopping_ = false, slow_ = false;
 };
 
 std::atomic<uint64_t> pools_created{0};
@@ -210,7 +300,7 @@ constexpr uint64_t kSubRead = uint64_t(4) << 20;
 // batch of at least kSplitBatch scattered reads (every other one from the stripe). Smaller requests and short batches
 // (a decode step's 24-48 Engram pages) are latency bound: a split batch waits for the slower drive's page, so they stay
 // on the primary, which serves them as single-drive reading always did.
-constexpr uint64_t kSplitBytes = uint64_t(8) << 20;
+constexpr uint64_t kSplitBytes = uint64_t(2) << 20;
 // Requests of kBalanceBytes up to kSplitBytes are never split, but a request whose chunks all have a stripe copy on one
 // location goes whole to whichever of the primary and that location has fewer bytes in flight (balanced routing; the
 // legacy routing: only while other requests are in flight, to the less loaded by the large-request shares).
@@ -773,7 +863,7 @@ struct MFile::Impl {
               if (xxh64(buffer.p, size_t(bytes)) == loc.manifest.hashes[size_t(slot)]) bitmap[size_t(slot)] = '1';
             } catch (const Error&) { read_errors.fetch_add(1); }
           }
-        }));
+        }, {ReadClass::Background, Clock::time_point::max()}));
       } catch (...) { finish(jobs, std::current_exception()); }
       finish(jobs);
       bool stable = loc.file->identity() == before && identity_of(loc.path) == before;
@@ -1096,7 +1186,7 @@ void MFile::preadv(const ss_mfile_io* ios, uint32_t n) {
     std::vector<Impl::Piece> scattered;
     try {
       for (const auto& p : pieces) {
-        if (p.bytes >= kSubRead) {
+        if (p.bytes >= kSubRead || expert_batch || current_read.traffic != ReadClass::Demand) {
           Impl* impl = impl_.get();
           Impl::Flight* fl = &flight;
           jobs.push_back(impl->locs[p.loc]->pool->submit([impl, p, fl] { fl->finished(p, impl->run(p)); }));

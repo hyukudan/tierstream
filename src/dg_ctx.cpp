@@ -342,6 +342,7 @@ class DeviceTransport final : public DgTransport {
     }
     return pool->submit_indexed([this, key, dst](uint32_t worker) { pool_reader(worker + 1, key, dst); }, true);
   }
+  void promote_read(void* handle) override { if (pool) pool->promote(handle); }
   bool read_unit_cancel(void* handle) noexcept override { return pool && pool->cancel(handle); }
   uint64_t read_landing_end(void* handle, LandingEnd* end) override {
     *end = LandingEnd{};
@@ -1095,6 +1096,7 @@ class DeviceDgCtx final : public DgCtx {
     out->wb_cancelled = a.wb_cancelled;
     out->wb_forced = a.wb_forced;
     out->wb_boundary_flushed = a.wb_boundary_flushed;
+    out->expert_d2h_bytes = a.expert_d2h_bytes;
     out->wb_issued_bytes = a.wb_issued_bytes;
     out->wb_completed_bytes = a.wb_completed_bytes;
     out->wb_cancelled_bytes = a.wb_cancelled_bytes;
@@ -1359,6 +1361,7 @@ class DeviceDgCtx final : public DgCtx {
     d.wb_cancelled = a.wb_cancelled - b.wb_cancelled;
     d.wb_forced = a.wb_forced - b.wb_forced;
     d.wb_boundary_flushed = a.wb_boundary_flushed - b.wb_boundary_flushed;
+    d.expert_d2h_bytes = a.expert_d2h_bytes - b.expert_d2h_bytes;
     d.wb_issued_bytes = a.wb_issued_bytes - b.wb_issued_bytes;
     d.wb_completed_bytes = a.wb_completed_bytes - b.wb_completed_bytes;
     d.wb_cancelled_bytes = a.wb_cancelled_bytes - b.wb_cancelled_bytes;
@@ -1546,6 +1549,7 @@ class DeviceDgCtx final : public DgCtx {
         {"free_slots", uint64_t(free_slots)}, {"blocks", uint64_t(x_.blocks)}, {"slots", uint64_t(x_.slots)},
         {"wb_deferred", s.wb_deferred}, {"wb_cancelled", s.wb_cancelled}, {"wb_forced", s.wb_forced},
         {"wb_boundary_flushed", s.wb_boundary_flushed}, {"wb_issued_bytes", s.wb_issued_bytes},
+        {"expert_d2h_bytes", s.expert_d2h_bytes},
         {"wb_completed_bytes", s.wb_completed_bytes}, {"wb_cancelled_bytes", s.wb_cancelled_bytes},
         {"wb_boundary_flushed_bytes", s.wb_boundary_flushed_bytes}, {"wb_forced_wait_ns", s.wb_forced_wait_ns},
         {"winpf_hints", s.winpf_hints},
@@ -2114,9 +2118,10 @@ class DeviceDgCtx final : public DgCtx {
           for (const Part& p : l.parts) *bytes += p.bytes;
           return std::function<uint64_t(uint32_t)>([this, c](uint32_t worker) { return read_chunk(*c, worker + 1); });
         };
-      // (no chunks, dg_landing_chunk 0xFFFFFFFF: the scheduler before, no reader reserved for demand reads)
+      // Even whole-unit landings use separate workers and bounce buffers.
       if (x_.disk_queue > 1)
-        transport_->pool = std::make_unique<DgReadPool>(x_.disk_queue, x_.landing_queued, x_.landing_chunk != 0);
+        transport_->pool = std::make_unique<DgReadPool>(x_.disk_queue, x_.landing_queued, x_.landing_chunk != 0,
+                                                          hint_readers(x_.L));
       transport_->unit_bytes = x_.unit_bytes;
       // dg_disk_queue_adapt (AUTO only, dg_layout): demand-only reads over a pool of more than one reader
       if (o_.dg_disk_queue_adapt) {

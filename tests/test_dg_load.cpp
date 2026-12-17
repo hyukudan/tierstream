@@ -262,6 +262,64 @@ TEST(dg_load_admission_and_options) {
 
 // The three-tier read pool (dg_disk_queue): reads run concurrently and finish in any order; each wait returns once its
 // own read finished, with its time, and rethrows its error; destruction with reads not waited for is safe.
+TEST(dg_isolated_edf_and_join) {
+  using namespace std::chrono_literals;
+  for (auto traffic : {ts::ReadClass::Hint, ts::ReadClass::Background}) {
+    ts::DgReadPool pool(2, 2, true, 2);
+    std::atomic<bool> release{false};
+    std::atomic<unsigned> started{0}, reads{0}, demands{0}, boosts{0};
+    auto wait_until = [](auto predicate) {
+      auto timeout = std::chrono::steady_clock::now() + 3s;
+      while (!predicate() && std::chrono::steady_clock::now() < timeout) std::this_thread::yield();
+      return predicate();
+    };
+    std::vector<void*> bad;
+    void* joined;
+    {
+      ts::ReadScope advice({traffic, ts::ReadClock::now()});
+      for (int i = 0; i < 64; ++i)
+        bad.push_back(pool.submit_indexed([&](uint32_t) {
+          auto* promotion = ts::current_read.promotion;
+          if (promotion) promotion->subscribe([&] { ++boosts; });
+          ++started;
+          while (!release.load()) std::this_thread::yield();
+        }, true));
+      joined = pool.submit_indexed([&](uint32_t) { ++reads; }, true);
+    }
+    CHECK(wait_until([&] { return started == 2; }));
+    pool.promote(joined);
+    auto demand = pool.submit([&] { ++demands; });
+    CHECK(wait_until([&] { return pool.done(joined) && pool.done(demand); }));
+    pool.promote(bad.front());
+    CHECK_EQ(boosts.load(), 1u);
+    CHECK_EQ(pool.counts().landing_running, 1u);
+    release = true;
+    pool.wait(demand);
+    pool.wait(joined);
+    for (auto job : bad) pool.wait(job);
+    CHECK_EQ(reads.load(), 1u);
+    CHECK_EQ(demands.load(), 1u);
+    CHECK_EQ(started.load(), 64u);
+  }
+  ts::DgReadPool pool(1);
+  std::atomic<bool> go{false};
+  ts::ReadScope first({ts::ReadClass::Demand, ts::ReadClock::now()});
+  auto gate = pool.submit([&] { while (!go.load()) std::this_thread::yield(); });
+  std::vector<int> order;
+  auto now = ts::ReadClock::now();
+  auto enqueue = [&](int delta) {
+    ts::ReadScope request({ts::ReadClass::Demand, now + std::chrono::milliseconds(delta)});
+    return pool.submit([&, delta] { order.push_back(delta); });
+  };
+  auto later = enqueue(40);
+  auto sooner = enqueue(1);
+  go = true;
+  pool.wait(gate);
+  pool.wait(later);
+  pool.wait(sooner);
+  CHECK(order == std::vector<int>({1, 40}));
+}
+
 TEST(dg_read_pool_overlaps_and_rethrows) {
   ts::DgReadPool pool(4);
   std::atomic<int> running{0}, most{0};
@@ -1309,7 +1367,8 @@ TEST(dg_failure_report_and_module_loading) {
   CHECK_EQ(offsetof(ss_dg_stats, ram_promotions), offsetof(ss_dg_stats, cold_bypass) + 8);
   CHECK_EQ(offsetof(ss_dg_stats, hot_protected_skips), offsetof(ss_dg_stats, ram_promotions) + 8);
   CHECK_EQ(offsetof(ss_dg_stats, free_host_blocks), offsetof(ss_dg_stats, hot_protected_skips) + 8);
-  CHECK_EQ(sizeof(ss_dg_stats), offsetof(ss_dg_stats, free_host_blocks) + 8);
+  CHECK_EQ(offsetof(ss_dg_stats, expert_d2h_bytes), offsetof(ss_dg_stats, free_host_blocks) + 8);
+  CHECK_EQ(sizeof(ss_dg_stats), offsetof(ss_dg_stats, expert_d2h_bytes) + 8);
   ss_dg_stats z{};
   CHECK_EQ(z.cuda_module_loading, 0u);  // 0 = unknown (a non-CUDA context, or a driver that does not say)
 }

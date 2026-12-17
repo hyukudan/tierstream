@@ -2,6 +2,8 @@
 # symbol of its CPU archive (dumpbin /symbols strix_stream.lib), and the SHA-256 of include/strix_stream/ss.h.
 # Checked by tools/check_old_symbols.py. Never regenerated from the current tree.
 ss.h-sha256 bdc137af7b7969da4abb395561d4d8fad60eab402030a5faff27d12bbd62cec9
+# Spec-7 appended expert_d2h_bytes to ss_dg_stats
+ss.h-sha256 3d22ff9ec08d7ae03b12245bfed7c16264e05eb27022c77e8a814ab0dedc9e59
 # Additive target-layer landing API and appended admission counters
 ss.h-sha256 f1b8eec8a5dc140a414fc26fadf9dc516081df24ec9e50e3c4a9e13777a253e1
 # devgate (additive: the device-gated declarations; no baseline declaration changed, diff 4dc53b0..devgate-ts)

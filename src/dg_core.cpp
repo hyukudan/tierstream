@@ -1,6 +1,7 @@
 // Device-gated decode mode: the cache state machine (dg_core.hpp).
 
 #include "dg_core.hpp"
+#include "tierstream/lease.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -59,6 +60,13 @@ DgCore::DgCore(const DgConfig& cfg, DgTransport* t) : c_(cfg), t_(t) {
   require(t_->parts() >= 1, SS_E_INVALID, "device-gated: a unit without parts");
   for (uint32_t p = 0; p < t_->parts(); ++p) unit_bytes_ += t_->part_bytes(p);
   apply_wb_defer();
+  if (c_.hotpin && c_.disk_tier) {
+    // Every settled host source is a reclaimable CLEAN_SHADOW. This also
+    // covers make_resident, placement rounds and layer-major evictions.
+    c_.file_backed = true;
+    c_.clean_evict = true;
+    touched_.reserve(keys_);
+  }
   if (c_.scored) {  // scored eviction: every table allocated now (the service never allocates)
     require(c_.w_trans <= 1000 && c_.w_freq <= 1000 && c_.w_rec <= 1000 &&
                 c_.w_trans + c_.w_freq + c_.w_rec == 1000,
@@ -471,7 +479,7 @@ void DgCore::enter() {
 void DgCore::poll_reads() {
   enter();
   end_reads([this](const Pending& p) { return t_->read_unit_done(p.handle); });  // every completed one, in any position
-  poll_landings(8);  // (the service's spin: a bounded look, the oldest first)
+  poll_landings(8);  // bounded work on the service thread
 }
 
 void DgCore::poll_landings(size_t max) {
@@ -496,8 +504,7 @@ void DgCore::expire_layer_landings(uint32_t g, const uint32_t* ids, uint32_t n) 
       ++st_.landing_expired_layer;
       continue;
     }
-    size_t i = 0;
-    while (landing_[i].key != k) ++i;
+    const size_t i = e_[k].landing_index;
     if (!cancel_landing(i)) {
       landing_[i].doomed = true;
       t_->read_landing_abort(landing_[i].handle);
@@ -509,7 +516,7 @@ bool DgCore::cancel_landing(size_t i) {
   DgTransport::LandingEnd end;
   if (!t_->read_landing_cancel(landing_[i].handle, &end)) return false;
   const uint32_t k = landing_[i].key;
-  landing_.erase(landing_.begin() + std::ptrdiff_t(i));
+  erase_landing(i);
   unland(k);
   ++st_.landing_cancelled;
   st_.landing_yields += end.yields;
@@ -535,7 +542,7 @@ void DgCore::cancel_landings() {
 // from its landing block exactly as from a pinned block (the block is free once that copy's event completed); of a
 // Landing key it ends that read first (out of order; the transport runs the rest of it as a demand read), then the
 // same: never a second read. A failed landing read frees its block and the key is file-homed again (a later demand
-// reads it as usual). At every boundary the reads in flight end (landed, or back to their file), and a landing not
+// reads it as usual outside Hotpin, which retains the error). At every boundary the reads in flight end (landed, or back to their file), and a landing not
 // demanded for landing_ttl boundaries goes back to its file without a copy. Off (landing_blocks 0): none of this runs.
 bool DgCore::advise_land(uint32_t g, uint32_t unit) {
   if (!c_.landing_blocks) return false;
@@ -554,12 +561,14 @@ bool DgCore::advise_land(uint32_t g, uint32_t unit) {
 bool DgCore::rolling_land(uint32_t g, uint32_t unit) {
   const uint32_t k = key(g, unit);
   auto& x = e_[k];
+  if (hotpin()) touch(k);
   if (x.home == Home::File && !land(k)) return false;
   if (x.home == Home::Landing || x.home == Home::Landed) x.rolling = true;
   return true;
 }
 
 bool DgCore::land(uint32_t k) {
+  if (e_[k].landing_error) return true;
   // Never queue advice behind demand or build up a backlog of speculative reads.
   if (!t_->disk_idle()) return false;
   Entry& x = e_[k];
@@ -571,12 +580,16 @@ bool DgCore::land(uint32_t k) {
   const int32_t l = free_lands_.back();
   void* h = nullptr;
   try {
+    const auto distance = (gated_of(k) + gated() - current_layer_) % gated();
+    ReadScope advice({ReadClass::Hint, ReadClock::now() + std::chrono::milliseconds(distance)});
     h = t_->read_landing_begin(k, land_block(l));
   } catch (...) {  // advice: nothing begun, the block stays free, the key in its file
+    if (hotpin()) x.landing_error = std::current_exception();
     ++st_.landing_failed;
     return true;  // advice consumed, no retry
   }
   free_lands_.pop_back();
+  x.landing_index = uint32_t(landing_.size());
   landing_.push_back({k, l, h, false});
   land_owner_[size_t(l)] = k;
   x.rolling = false;
@@ -589,14 +602,23 @@ bool DgCore::land(uint32_t k) {
   return true;
 }
 
+void DgCore::erase_landing(size_t i) {
+  landing_[i] = landing_.back();
+  e_[landing_[i].key].landing_index = uint32_t(i);
+  landing_.pop_back();
+}
+
 bool DgCore::end_landing(size_t i) {
   const LandRead r = landing_[i];
-  landing_.erase(landing_.begin() + std::ptrdiff_t(i));
+  erase_landing(i);
   bool ok = true;
   DgTransport::LandingEnd end;
   try {
     t_->read_landing_end(r.handle, &end);
-  } catch (...) {  // advice: its error is dropped (a demand's own read reports it)
+  } catch (...) {
+    // A verified Hotpin read that failed must never be published or silently
+    // retried by a join. Legacy advice retains its best-effort semantics.
+    if (hotpin()) e_[r.key].landing_error = std::current_exception();
     ok = false;
   }
   st_.landing_yields += end.yields;
@@ -679,10 +701,12 @@ std::vector<uint32_t> DgCore::residency() const {
   return out;
 }
 
-// Read immutable file bytes straight into their future RAM home. Only Host
-// entries are quiescent. Never steal a block from an outstanding transfer.
+// Lazy exponential decay, with a 128-pass half-life. The scale preserves
+// fractional traffic weights while keeping admission comparisons integral.
 uint32_t DgCore::frequency(uint32_t k) const {
   const auto& x = e_[k];
+  if (hotpin())
+    return uint32_t(x.heat * std::exp2(-double(epoch_ - x.score_epoch) / frequency_interval_));
   return dg_frequency(x.hits, epoch_ - x.demand_epoch, frequency_interval_);
 }
 
@@ -690,12 +714,7 @@ uint32_t DgCore::frequency(uint32_t k) const {
 // backing over a unique warm home. Compare against the least frequent host,
 // breaking ties in LRU order. A failed read returns the block via undo_pending.
 int32_t DgCore::promote_block(uint32_t prior) {
-  return acquire_ram(prior ? prior + 1 : 0, false);
-}
-
-// Reclaim duplicates first. A demotion already won device admission and
-// needs only outrank the weakest unique RAM home, without a second margin.
-int32_t DgCore::acquire_ram(uint32_t score, bool demotion) {
+  const uint32_t score = prior ? prior + demand_weight : 0;
   if (free_blocks_.empty() && backed_) {
     for (uint32_t v = tail_; v != kNone; v = e_[v].prev) {
       auto& x = e_[v];
@@ -715,7 +734,7 @@ int32_t DgCore::acquire_ram(uint32_t score, bool demotion) {
       if (victim == kNone || frequency(v) < frequency(victim)) victim = v;
       if (!frequency(victim)) break;
     }
-    if (victim == kNone || 4 * score <= (demotion ? 4u : 5u) * frequency(victim)) return -1;
+    if (victim == kNone || 4ull * score <= 5ull * frequency(victim)) return -1;
     auto& x = e_[victim];
     hunlink(victim);
     free_blocks_.push_back(x.block);
@@ -727,15 +746,6 @@ int32_t DgCore::acquire_ram(uint32_t score, bool demotion) {
   const int32_t b = free_blocks_.back();
   free_blocks_.pop_back();
   return b;
-}
-
-// Leave the chosen block on top for the existing write-back path.
-bool DgCore::reserve_demotion(uint32_t k) {
-  if (!c_.home_blocks || !frequency(k)) return false;
-  const int32_t b = acquire_ram(frequency(k), true);
-  if (b < 0) return false;
-  free_blocks_.push_back(b);
-  return true;
 }
 
 int32_t DgCore::warm_block() {
@@ -813,7 +823,7 @@ bool DgCore::evict_other_layer(uint32_t g, uint32_t candidate) {
     if (v == kNone || frequency(k) < frequency(v)) v = k;
     if (!hotpin() || !frequency(v)) break;
   }
-  if (v == kNone || (hotpin() && 4 * candidate <= 5 * frequency(v))) return false;
+  if (v == kNone || (hotpin() && 4ull * candidate < 5ull * frequency(v))) return false;
   Entry& x = e_[v];
   if (!hotpin() && !x.backed && !c_.file_backed && free_blocks_.empty()) {
     // The token's demand copies so far land (kDem synced): their source blocks are free now, as the boundary's
@@ -835,7 +845,7 @@ bool DgCore::evict_other_layer(uint32_t g, uint32_t candidate) {
   }
   // dg_clean_evict (the boundary's accept): with still no free block the victim goes to its file, no pinned unit
   // displaced for a block; else three-tier: RAM -> drop frees a block (no copy)
-  const bool clean = !x.backed && (hotpin() ? !reserve_demotion(v) : clean_now());
+  const bool clean = !x.backed && clean_now();
   if (!x.backed && !clean && free_blocks_.empty()) drop_host_lru();
   if (!x.backed && free_blocks_.empty() && !c_.disk_tier) return false;
   const int32_t slot = x.slot;
@@ -848,6 +858,7 @@ bool DgCore::evict_other_layer(uint32_t g, uint32_t candidate) {
     const int32_t b = free_blocks_.back();
     free_blocks_.pop_back();
     t_->d2h(slot, b);
+    st_.expert_d2h_bytes += unit_bytes_;
     void* ev = event();
     t_->record(ev, DgTransport::kD2h);
     t_->event_sync(ev);
@@ -1122,6 +1133,7 @@ void DgCore::submit_part(Deferred& d) {
   const uint64_t b = t_->part_bytes(p);
   d.bytes += b;
   outstanding_ += b;
+  st_.expert_d2h_bytes += b;
   st_.wb_issued_bytes += b;
 }
 
@@ -1236,6 +1248,8 @@ void DgCore::begin_token(uint32_t seq, const std::vector<uint8_t>* run) {
     require(epoch_ < (uint64_t(1) << 63), SS_E_BACKEND,
             "device-gated: the scored eviction's epoch counter is exhausted");
     ++epoch_;
+    current_layer_ = lm_g_ == kNone ? 0 : lm_g_;
+    touched_.clear();
     device_floor_ = kNone;
     frequency_interval_ = 128u * (lm_g_ == kNone ? 1u : gated());
   }
@@ -1279,8 +1293,7 @@ bool DgCore::fetch_impl(uint32_t g, uint32_t unit, bool prefetch, bool budgeted)
   if (x.home == Home::Landing || x.home == Home::Landed) {
     if (prefetch) return false;  // a landing is promoted by a demand only: an advice never takes a slot for it
     if (x.home == Home::Landing) {  // its read ends now (out of order; the transport starts it if still queued)
-      size_t i = 0;
-      while (landing_[i].key != k) ++i;
+      const size_t i = x.landing_index;
       const bool late = !t_->read_unit_done(landing_[i].handle);  // (a completed one: landed, not late)
       const auto t0 = std::chrono::steady_clock::now();
       const bool ok = end_landing(i);  // (failed: the key is file-homed again and read below as any file miss)
@@ -1291,6 +1304,7 @@ bool DgCore::fetch_impl(uint32_t g, uint32_t unit, bool prefetch, bool budgeted)
       }
     }
   }
+  if (!prefetch && x.landing_error) std::rethrow_exception(x.landing_error);
   // a prefetch over budget does nothing at all (no copy and no resurrection); dg_no_admit issues none
   if (prefetch && budgeted && (pf_layer_[g] >= c_.prefetch_per_layer || pf_token_ >= c_.prefetch_per_token))
     return false;
@@ -1366,9 +1380,10 @@ bool DgCore::fetch_impl(uint32_t g, uint32_t unit, bool prefetch, bool budgeted)
   const bool disk = x.home == Home::File || x.home == Home::Landed;
   if (filter && prefetch && (disk || pressure)) return false;
   const uint32_t prior = filter ? frequency(k) : 0;
+  const bool repeat = filter && x.demand_epoch && epoch_ - x.demand_epoch < frequency_interval_;
   // Bank routing protects persistent VRAM independently of RAM admission.
   // Even the first touch can leave a RAM home when the bank releases it.
-  bool bypass = filter && disk && (!prior || (c_.home_blocks && prior == 1));
+  bool bypass = filter && disk && (!repeat || (c_.home_blocks && prior <= demand_weight));
   if (filter && !prefetch && pressure && !bypass) {
     // Within an epoch incumbent scores can only rise. Cache a lower
     // bound once and resolve ties and competing arrivals at the boundary.
@@ -1377,7 +1392,7 @@ bool DgCore::fetch_impl(uint32_t g, uint32_t unit, bool prefetch, bool budgeted)
         if (e_[v].home == Home::Device && !e_[v].wb_pending)
           device_floor_ = std::min(device_floor_, frequency(v));
     }
-    bypass = device_floor_ == kNone || 4 * (prior + 1) <= 5 * device_floor_;
+    bypass = device_floor_ == kNone || 4ull * (prior + demand_weight) < 5ull * device_floor_;
   }
   const bool transient = c_.no_admit || (!filter && guard && pressure &&
       (!x.demand_epoch || epoch_ - x.demand_epoch >= 128));
@@ -1418,7 +1433,7 @@ bool DgCore::fetch_impl(uint32_t g, uint32_t unit, bool prefetch, bool budgeted)
         collect();
         ++st_.stalled;
       }
-      if (free_slots_.empty() && lm_g_ != kNone && !bypass) evict_other_layer(g, prior + 1);
+      if (free_slots_.empty() && lm_g_ != kNone && !bypass) evict_other_layer(g, prior + demand_weight);
       if (free_slots_.empty()) fail(SS_E_BACKEND, "device-gated: no free slot, no bank slot, no write-back to wait for");
       slot = free_slots_.back();
       free_slots_.pop_back();
@@ -1445,13 +1460,14 @@ bool DgCore::fetch_impl(uint32_t g, uint32_t unit, bool prefetch, bool budgeted)
       }
       const bool warm = !guard || (x.demand_epoch && epoch_ - x.demand_epoch < 512);
       if (filter) {
-        stage = promote_block(prior);
+        stage = promote_block(repeat ? prior : 0);
       } else {
         stage = bank && warm ? keep_block() : -1;  // dg_bank_keep: into its RAM home (no staging buffer), else staged
         if (stage < 0 && !prefetch) stage = warm_block();
       }
       if (stage < 0) stage = take_stage();
       const auto t0 = std::chrono::steady_clock::now();
+      ReadScope request({prefetch ? ReadClass::Hint : ReadClass::Demand, ReadClock::now()});
       h = t_->read_slot_begin(k, stage, slot);
       st_.disk_read_ns += uint64_t(
           std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
@@ -1474,7 +1490,7 @@ bool DgCore::fetch_impl(uint32_t g, uint32_t unit, bool prefetch, bool budgeted)
     set_entry(k, slot);  // the mirror now (as a synchronous fetch), the device's entry with the copy
   } else if (x.home == Home::Landed) {  // its landing block is free again once this copy's event completed
     if (!prefetch) {
-      x.block = filter ? promote_block(prior) : warm_block();
+      x.block = filter ? promote_block(repeat ? prior : 0) : warm_block();
       if (filter && x.block >= 0) ++st_.ram_promotions;
       if (x.block >= 0) t_->h2h(land_block(x.land), x.block);
     }
@@ -1557,6 +1573,12 @@ void DgCore::cover(uint32_t g, uint32_t unit) {
   }
 }
 
+void DgCore::touch(uint32_t k) {
+  if (e_[k].touch_epoch == epoch_) return;
+  e_[k].touch_epoch = epoch_;
+  touched_.push_back(k);
+}
+
 void DgCore::use(uint32_t g, uint32_t unit, bool was_miss) {
   enter();
   const uint32_t k = key(g, unit);
@@ -1571,7 +1593,8 @@ void DgCore::use(uint32_t g, uint32_t unit, bool was_miss) {
       ++st_.miss_layers;
     }
   }
-  if (c_.scored && x.demand_epoch != epoch_) x.hits = uint16_t(std::min(65535u, frequency(k) + 1));
+  if (hotpin()) touch(k);
+  else if (c_.scored && x.demand_epoch != epoch_) x.hits = uint16_t(std::min(65535u, frequency(k) + 1));
   x.demand_epoch = c_.scored ? epoch_ : st_.tokens + 1;  // a demand use (never a prefetch, a resurrection, a seed)
   if (x.via_prefetch && !x.used) {
     x.used = true;
@@ -1599,6 +1622,7 @@ void DgCore::serve_demand(uint32_t g, const uint32_t* ids, uint32_t n, uint64_t 
   if (wp_.enable && !win_w_.empty() && (!wp_.top_k || n % wp_.top_k != 0))  // winpf: a hinted window's export
     fail(SS_E_BACKEND, "winpf: gated layer " + std::to_string(g) + " exported " + std::to_string(n) +
                            " ids: not rows x top_k (" + std::to_string(wp_.top_k) + ")");
+  current_layer_ = g;
   shadow_demand(g, ids, n);  // (the homes before this layer's fetches)
   if (diag_ && mask) t_->diag_mark(g, 0);
   bool first_marked = false;
@@ -1625,7 +1649,11 @@ void DgCore::serve_demand(uint32_t g, const uint32_t* ids, uint32_t n, uint64_t 
       ++st_.covered;
     } else if (c_.landing_blocks && e_[key(g, ids[i])].home == Home::Landing) {
       if (std::find(late_.begin(), late_.end(), ids[i]) != late_.end()) ++late_covered;
-      else late_.push_back(ids[i]);
+      else {
+        const auto& x = e_[key(g, ids[i])];
+        t_->promote_read(landing_[x.landing_index].handle);
+        late_.push_back(ids[i]);
+      }
     } else {
       miss(ids[i]);
     }
@@ -1723,6 +1751,9 @@ void DgCore::serve_prediction(uint32_t g_next, const uint32_t* pred, uint32_t n,
 void DgCore::serve_prediction_impl(uint32_t g_next, const uint32_t* pred, uint32_t n, uint32_t n_export, bool ahead) {
   if (g_next >= gated()) return;
   const uint32_t nu = units(g_next);
+  if (hotpin())
+    for (uint32_t i = 0; i < n; ++i)
+      if (pred[i] < nu) touch(key(g_next, pred[i]));
   if (wp_.enable && !win_w_.empty()) {
     // winpf: the window's row predictions ranked by weighted row votes, then by the best rank inside a row (the
     // predictor's order), then by unit (deterministic); the head is admitted under the l+1 cap, the vote floor, the
@@ -1846,6 +1877,16 @@ void DgCore::end_token(const std::vector<uint32_t>& keep, uint32_t rows) {
       if (k == kNone || future(k) || ++e_[k].land_age < std::max<uint32_t>(c_.landing_ttl, 1)) continue;  // (TTL 0: as 1 here)
       unland(k);
       ++st_.landing_expired;
+    }
+  }
+  // Commit one contribution per expert. A verified use supersedes advice.
+  if (hotpin()) {
+    const uint32_t weight = rows > 1 && win_w_.empty() ? 3500 : demand_weight;
+    for (uint32_t k : touched_) {
+      auto& x = e_[k];
+      x.heat = uint32_t(std::min<uint64_t>(UINT32_MAX - demand_weight,
+          uint64_t(frequency(k)) + (x.demand_epoch == epoch_ ? weight : 1000)));
+      x.score_epoch = epoch_;
     }
   }
   const bool hinted = !win_w_.empty();  // winpf: this token was a hinted window
@@ -2007,10 +2048,8 @@ void DgCore::end_token(const std::vector<uint32_t>& keep, uint32_t rows) {
   };
   auto accept = [&](uint32_t k) {
     Entry& x = e_[k];
-    // Only displaced, previously demanded incumbents merit a D2H swap.
-    // Zero-frequency seed entries and UMA still use clean eviction.
-    const bool clean = !x.backed && (filter ? base + got >= c_.spare_target || !reserve_demotion(k)
-                                            : clean_now());
+    // CLEAN_SHADOW restores the host home. CLEAN_DROP needs only the file.
+    const bool clean = !x.backed && clean_now();
     if (x.backed || clean || (free_blocks_.empty() && !drop_host_lru() && c_.disk_tier)) {
       // a clean copy (its block is its home again) or, three-tier with no block to free, its file: no copy
       if (x.backed) ++st_.inclusive_drops;
@@ -2132,6 +2171,7 @@ void DgCore::end_token(const std::vector<uint32_t>& keep, uint32_t rows) {
     const uint32_t k = victims_[i];
     Entry& x = e_[k];
     t_->d2h(x.slot, x.block);
+    st_.expert_d2h_bytes += unit_bytes_;
     if (mut_ == kEarlyWritebackBlock) free_blocks_.push_back(x.block);
     void* ev = event();
     t_->record(ev, DgTransport::kD2h);
@@ -2255,6 +2295,7 @@ void DgCore::select_scored(size_t need, const std::function<bool(uint32_t)>& eli
       const bool incoming_a = e_[a.key].home == Home::Coming;
       const bool incoming_b = e_[b.key].home == Home::Coming;
       if (incoming_a != incoming_b) {
+        if (hotpin()) return incoming_a ? 4 * a.s < 5 * b.s : 5 * a.s <= 4 * b.s;
         // Scores fit in 33 bits. Exact 5:4 comparison, ties stay resident.
         return incoming_a ? 4 * a.s <= 5 * b.s : 5 * a.s < 4 * b.s;
       }
@@ -2311,6 +2352,8 @@ void DgCore::set_policy(uint32_t policy) {
   c_.scored_auto = policy == 2;
   reset_score();
   for (Entry& x : e_) {
+    x.heat = 0;
+    x.score_epoch = x.touch_epoch = 0;
     x.hits = 0;
     x.demand_epoch = x.lru_stamp = 0;
   }
@@ -2711,6 +2754,7 @@ DgCore::ResidentResult DgCore::make_resident(uint32_t g, const std::vector<uint3
         int32_t b = -1;
         if (!no_copy) {
           b = free_blocks_.back();
+          st_.expert_d2h_bytes += unit_bytes_;
           t_->d2h(x.slot, b);  // the dirty unit's only copy: written back before its slot is reused
           free_blocks_.pop_back();
           ++n_wb;
@@ -3067,6 +3111,7 @@ DgRoundOut DgCore::round(const DgRoundIn& in, const std::vector<uint32_t>& kept_
           } else {
             for (uint32_t p = 0; p < t_->parts(); ++p) t_->d2h_part(DgTransport::kDem, slot, b, p);
           }
+          st_.expert_d2h_bytes += ub;
           t_->sync(ws);
         } catch (...) {
           free_blocks_.push_back(b);  // the unit keeps its slot (its only copy)
@@ -3191,7 +3236,7 @@ bool DgCore::same_open_state(const DgCore& b) const {
   auto entry = [](const Entry& x) {
     return std::tie(x.home, x.slot, x.block, x.prev, x.next, x.in_list, x.wb_pending, x.via_prefetch, x.used,
                     x.pf_kind, x.pf_late, x.pf_bucket, x.demand_epoch, x.lru_stamp, x.backed, x.in_hlist, x.hprev,
-                    x.hits, x.transient, x.rolling, x.hnext, x.land, x.land_age, x.hfront, x.keep_mid);
+                    x.hits, x.heat, x.score_epoch, x.touch_epoch, x.transient, x.rolling, x.hnext, x.land, x.land_age, x.hfront, x.keep_mid);
   };
   if (cfg(c_) != cfg(b.c_) || wp(wp_) != wp(b.wp_) || e_.size() != b.e_.size()) return false;
   if (std::tie(hhead_, htail_, hmid_, hfront_n_, on_host_, on_file_, backed_) !=
@@ -3290,8 +3335,12 @@ void DgCore::reset_open() {
       } else if (src == file) t_->read_unit(k, block(dst));
       else if (src < P && dst < P) t_->d2d(int32_t(src), int32_t(dst));
       else if (src < P) {
-        t_->d2h(int32_t(src), block(dst));
-        t_->sync(DgTransport::kD2h);
+        if (c_.hotpin && c_.disk_tier) t_->read_unit(k, block(dst));
+        else {
+          t_->d2h(int32_t(src), block(dst));
+          st_.expert_d2h_bytes += unit_bytes_;
+          t_->sync(DgTransport::kD2h);
+        }
       } else if (dst < P) {
         t_->h2d(DgTransport::kDem, int32_t(dst), block(src));
         t_->sync(DgTransport::kDem);

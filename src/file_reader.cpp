@@ -28,7 +28,7 @@
 namespace ts {
 namespace {
 struct DriveRing {
-  static constexpr unsigned depth = 16;
+  static constexpr unsigned depth = 32;
   static constexpr unsigned chunk = 1u << 20;
   io_uring ring{};
   bool ready = io_uring_queue_init(depth, &ring, 0) == 0;
@@ -39,12 +39,20 @@ struct DriveRing {
 
   bool batch(int fd, char* dst, unsigned bytes, uint64_t offset) {
     if (!ready) return false;
+    // A worker can switch files and staging buffers between calls. Pin only
+    // for this batch and unregister after draining every CQE, including errors.
+    iovec buffer{dst, bytes};
+    const bool fixed_file = io_uring_register_files(&ring, &fd, 1) == 0;
+    const bool fixed_buffer = io_uring_register_buffers(&ring, &buffer, 1) == 0;
     unsigned count = 0;
     for (unsigned pos = 0; pos < bytes; pos += chunk) {
       auto* sqe = io_uring_get_sqe(&ring);
       if (!sqe) break;
       unsigned len = std::min(chunk, bytes - pos);
-      io_uring_prep_read(sqe, fd, dst + pos, len, offset + pos);
+      const int file = fixed_file ? 0 : fd;
+      if (fixed_buffer) io_uring_prep_read_fixed(sqe, file, dst + pos, len, offset + pos, 0);
+      else io_uring_prep_read(sqe, file, dst + pos, len, offset + pos);
+      if (fixed_file) sqe->flags |= IOSQE_FIXED_FILE;
       sqe->user_data = len;
       ++count;
     }
@@ -60,7 +68,7 @@ struct DriveRing {
     // Completions can arrive out of order. Drain even after a short read or
     // partial submission before letting pread or the caller reuse these pages.
     bool complete = submitted == (bytes + chunk - 1) / chunk;
-    bool usable = complete;
+    bool usable = complete, short_read = false;
     while (submitted) {
       io_uring_cqe* cqe = nullptr;
       int rc = io_uring_wait_cqes(&ring, &cqe, submitted, nullptr, nullptr);
@@ -71,14 +79,20 @@ struct DriveRing {
         while (io_uring_peek_cqe(&ring, &cqe) != 0) std::this_thread::yield();
       }
       if (cqe->res < 0) usable = false;
-      if (cqe->res != int(cqe->user_data)) complete = false;
+      if (cqe->res != int(cqe->user_data)) {
+        complete = false;
+        if (cqe->res >= 0) short_read = true;
+      }
       io_uring_cqe_seen(&ring, cqe);
       --submitted;
     }
+    if (fixed_buffer && io_uring_unregister_buffers(&ring)) usable = false;
+    if (fixed_file && io_uring_unregister_files(&ring)) usable = false;
     if (!usable) {
       io_uring_queue_exit(&ring);
       ready = false;
     }
+    if (short_read) fail(SS_E_IO, "io_uring: short expert read");
     return complete;
   }
 };
@@ -223,7 +237,9 @@ uint64_t File::pread(void* dst, uint64_t n, uint64_t offset) const {
   uint64_t done = 0;
   char* p = static_cast<char*>(dst);
 #if defined(__linux__) && defined(STRIX_TS_HAVE_IO_URING)
-  if (direct_ && ring_read(device_, fd_, dst, n, offset)) return n;
+  // Aligned tail reads may legally extend beyond EOF. Only full spans
+  // have the ring's strict exact-completion contract.
+  if (direct_ && offset <= size_ && n <= size_ - offset && ring_read(device_, fd_, dst, n, offset)) return n;
 #endif
   while (done < n) {
     size_t want = size_t(n - done > (uint64_t(1) << 30) ? (uint64_t(1) << 30) : n - done);

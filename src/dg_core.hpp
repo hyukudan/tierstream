@@ -9,6 +9,7 @@
 #pragma once
 
 #include <atomic>
+#include <exception>
 #include <cstdint>
 
 #include "dg_score.hpp"
@@ -118,6 +119,7 @@ class DgTransport {
   // behind every demand read the transport has not started yet. Ended and queried as read_unit_begin's handles (an
   // end of one still queued starts it first). Default: read_unit_begin.
   virtual bool disk_idle() { return true; }
+  virtual void promote_read(void*) {}
   virtual void* read_landing_begin(uint32_t key, int32_t block) { return read_unit_begin(key, block); }
   // A landing read that is not running (never started, still queued behind the cap; or a chunked one that yielded its
   // reader part-way) is dropped: true = nothing will be written into its block any more and the handle is gone (never
@@ -245,6 +247,7 @@ struct DgStats {
   // write-back copy submitted (both modes), completed (collected), never copied (cancelled, or the unsent parts of a
   // partly submitted victim resurrected), submitted by a boundary's flush; the host's waits of the forced path.
   uint64_t wb_deferred = 0, wb_cancelled = 0, wb_forced = 0, wb_boundary_flushed = 0;
+  uint64_t expert_d2h_bytes = 0;
   uint64_t wb_issued_bytes = 0, wb_completed_bytes = 0, wb_cancelled_bytes = 0, wb_boundary_flushed_bytes = 0;
   uint64_t wb_forced_wait_ns = 0;
   // winpf: window hints; prior (gated layers < P, between tokens) and l+1 (in-token) prefetch
@@ -665,6 +668,7 @@ class DgCore {
   size_t pending_writebacks() const;  // deferred + non-discarded recorded write-backs (the boundary's pending)
   bool wb_pending(uint32_t k) const { return e_[k].wb_pending; }
   uint64_t lru_stamp(uint32_t k) const { return e_[k].lru_stamp; }
+  uint32_t heat(uint32_t k) const { return frequency(k); }
   uint64_t demand_epoch(uint32_t k) const { return e_[k].demand_epoch; }
   uint64_t epoch() const { return epoch_; }
   uint64_t stamp_counter() const { return stamp_; }
@@ -689,6 +693,9 @@ class DgCore {
     uint8_t pf_kind = 0;        // winpf: 0 = generic / demand, 1 = prior, 2 = l+1
     bool pf_late = false;       // winpf: a demand waited for this prefetch's copies
     uint8_t pf_bucket = 0;      // winpf: the l+1 (votes, rank) bucket
+    std::exception_ptr landing_error;
+    uint64_t score_epoch = 0, touch_epoch = 0;
+    uint32_t heat = 0, landing_index = 0;
     uint16_t hits = 0;  // distinct demand epochs, retained even at Home::File
     bool transient = false;
     uint64_t demand_epoch = 0;  // scored: the epoch of its last demand use (0 = never; place / seed / prefetch: 0)
@@ -733,9 +740,12 @@ class DgCore {
   bool hotpin() const { return c_.hotpin && c_.disk_tier && c_.scored && !c_.no_admit; }
   uint32_t frequency(uint32_t k) const;
   int32_t promote_block(uint32_t prior);
-  int32_t acquire_ram(uint32_t score, bool demotion);
-  bool reserve_demotion(uint32_t k);
+  static constexpr uint32_t demand_weight = 10000;
+  void touch(uint32_t k);
+  std::vector<uint32_t> touched_;
+  void erase_landing(size_t i);
   uint32_t device_floor_ = kNone;
+  uint32_t current_layer_ = 0;
   uint32_t frequency_interval_ = 128;
   int32_t warm_block();
   int32_t keep_block();  // dg_bank_keep: a bank file miss's block (-1: a staging buffer)
@@ -785,7 +795,9 @@ class DgCore {
   // skip (make_resident): keys never dropped; count = false: not counted in disk_drops
   bool drop_host_lru(const std::vector<uint8_t>* skip = nullptr, bool count = true);
   // dg_clean_evict: a device victim without a free block goes to its file (three-tier), no pinned unit displaced
-  bool clean_now() const { return c_.clean_evict && c_.disk_tier && (c_.file_backed || free_blocks_.empty()); }
+  bool clean_now() const {
+    return c_.disk_tier && (c_.hotpin || (c_.clean_evict && (c_.file_backed || free_blocks_.empty())));
+  }
   void count_clean() {
     ++st_.clean_drops;
     st_.clean_drop_bytes += unit_bytes_;

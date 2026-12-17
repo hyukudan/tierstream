@@ -457,8 +457,54 @@ TEST(mfile_consecutive_chunks_to_unaligned_eof) {
   CHECK(t.equal(*f, 39 * C, 4096));
 }
 
+TEST(mfile_subexpert_three_locations_and_guard) {
+  Fixture t;
+  constexpr uint64_t gu = 12533760, down = 6266880, unit = gu + down;
+  t.bytes.resize(2 * unit);
+  put(t.primary, t.bytes.data(), t.bytes.size());
+  const auto grid = expert_grid(unit, t.bytes.size());
+  const unsigned placement[] = {2,1,2,0,1,2,1,0, 1,0,1,1,0,1,0,1};
+  const auto third = t.root / "third";
+  fs::create_directories(third);
+  t.manifest.primary_size = t.bytes.size();
+  t.manifest.primary_sha256 = sha256_file(t.primary.u8string());
+  for (unsigned drive : {1u, 2u}) {
+    const auto dir = drive == 1 ? t.secondary : third;
+    auto m = t.manifest;
+    m.chunk_bytes = grid.chunk_bytes;
+    m.expert_bytes = unit;
+    m.runs.clear();
+    m.hashes.clear();
+    std::ofstream out(dir / m.data_name, std::ios::binary);
+    for (unsigned i = 0; i < 16; ++i) {
+      if (placement[i] != drive) continue;
+      const auto bytes = grid.length(i, t.bytes.size());
+      std::vector<char> slot(size_t(grid.chunk_bytes), 0);
+      std::memcpy(slot.data(), t.bytes.data() + grid.offset(i), size_t(bytes));
+      m.runs.push_back({i, 1, m.hashes.size()});
+      m.hashes.push_back(xxh64(slot.data(), size_t(bytes)));
+      out.write(slot.data(), std::streamsize(slot.size()));
+    }
+    out.close();
+    m.data_size = m.hashes.size() * m.chunk_bytes;
+    write_file_atomic((dir / stripe_manifest_name(m.primary_basename)).u8string(), stripe_manifest_write(m));
+  }
+  auto f = MFile::open(t.primary.u8string(), t.secondary.u8string() + ";" + third.u8string(), t.options());
+  for (uint64_t base : {uint64_t(0), unit}) {
+    for (auto bytes : {gu, down}) {
+      auto before = counters(*f);
+      CHECK(t.equal(*f, base + (bytes == gu ? 0 : gu), bytes));
+      auto after = counters(*f);
+      CHECK(after.bytes[0] > before.bytes[0]);
+      CHECK(after.bytes[1] > before.bytes[1]);
+      CHECK_EQ(after.bytes[2] > before.bytes[2], base == 0);
+      CHECK_EQ(after.fallback_bytes, 0u);
+    }
+  }
+}
+
 TEST(mfile_size_rule_routing) {
-  // the primary holds every byte: requests under 8 MiB and short batches read the primary only; large requests and
+  // the primary holds every byte: requests under 2 MiB and short batches read the primary only; large requests and
   // batches of at least 64 scattered reads also use the stripe; bytes are the primary's either way. Balanced routing
   // also sends medium requests within one stripe location's chunks there (its own tests), so it reads small ones here.
   for (bool legacy : {true, false}) {
@@ -466,13 +512,13 @@ TEST(mfile_size_rule_routing) {
     auto f = t.open(SS_MFILE_VERIFY_ALWAYS, true, false, legacy);
     auto base = counters(*f);
     CHECK(t.equal(*f, C, legacy ? C : C - 4096));
-    CHECK(t.equal(*f, 0, 7 * C));
+    CHECK(t.equal(*f, 0, 2 * C - 4096));
     auto small = counters(*f);
     CHECK_EQ(small.bytes[1], base.bytes[1]);
-    CHECK(t.equal(*f, 0, 8 * C));
+    CHECK(t.equal(*f, 0, 2 * C));
     auto large = counters(*f);
-    CHECK_EQ(large.bytes[1] - small.bytes[1], uint64_t(4 * C));
-    CHECK_EQ(large.bytes[0] - small.bytes[0], uint64_t(4 * C));
+    CHECK_EQ(large.bytes[1] - small.bytes[1], C);
+    CHECK_EQ(large.bytes[0] - small.bytes[0], C);
     std::vector<std::unique_ptr<Buffer>> pages;  // Buffer owns raw aligned memory: never copied
     std::vector<ss_mfile_io> ios;
     // 64 pages on stripe chunks (odd chunks, 4 KiB apart inside them)

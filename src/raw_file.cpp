@@ -640,7 +640,9 @@ uint64_t RawFile::read(void* dst, uint64_t n, uint64_t offset) const {
   uint64_t done = 0;
   char* p = static_cast<char*>(dst);
 #if defined(__linux__) && defined(STRIX_TS_HAVE_IO_URING)
-  if (direct_ && ring_read(device_, fd_, dst, n, offset)) return n;
+  // Aligned tail reads may legally extend beyond EOF. Only full spans
+  // have the ring's strict exact-completion contract.
+  if (direct_ && offset <= size_ && n <= size_ - offset && ring_read(device_, fd_, dst, n, offset)) return n;
 #endif
   while (done < n) {
     size_t want = size_t(std::min<uint64_t>(n - done, uint64_t(1) << 30));

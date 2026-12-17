@@ -6932,6 +6932,29 @@ TEST(dg_landing_off_is_today) {
 
 // Predicted file-homed units land (no slot taken); a demand of a landed one copies it from its landing block (no file
 // read); one never demanded goes back to its file at the boundary (TTL 1), its block free.
+TEST(dg_hotpin_weighted_unique_pass) {
+  const auto disk = disk_flags(8, 2, 4);
+  ResRig r({4, 4}, 2, 2, 0, true, &disk, 2, 3, 0, [](DgConfig& c) {
+    c.hotpin = c.scored_auto = true;
+  });
+  r.t->set_eager(true);
+  r.core->begin_token(++r.seq);
+  serve_layer(r, 0, {0, 0});
+  const uint32_t pred[] = {0, 1, 1};
+  r.core->serve_prediction(1, pred, 3);
+  serve_layer(r, 1, {0});
+  r.core->end_token({}, 4);
+  CHECK_EQ(r.core->heat(0), 3500u);
+  CHECK_EQ(r.core->heat(4), 3500u);
+  CHECK_EQ(r.core->heat(5), 1000u);
+  r.core->begin_token(++r.seq);
+  serve_layer(r, 0, {1});
+  r.core->end_token({});
+  CHECK_EQ(r.core->heat(1), 10000u);
+  CHECK(r.core->heat(0) < 3500u);
+  CHECK_EQ(r.core->stats().expert_d2h_bytes, 0u);
+}
+
 TEST(dg_hotpin_rtx_coding_pass2) {
   constexpr uint32_t hot = 4425, ram = 4400, width = 150;
   std::vector<uint32_t> layers(61, width);
@@ -6979,7 +7002,20 @@ TEST(dg_hotpin_rtx_coding_pass2) {
     CHECK_EQ(r.core->stats().clean_drops, 0u);
     CHECK_EQ(r.core->stats().wb_issued_bytes, 0u);
     CHECK_EQ(r.core->host_order().size(), ram);
+    CHECK_EQ(r.core->stats().expert_d2h_bytes, 0u);
   }
+  // Shift traffic from trained device seeds into the two lower tiers.
+  for (uint32_t t = 0; t < 505; ++t) {
+    r.core->begin_token(++r.seq);
+    for (uint32_t g = 30; g < layers.size(); ++g) serve_layer(r, g, {0, 1, 2, 3});
+    r.core->end_token({});
+    CHECK_EQ(r.core->stats().expert_d2h_bytes, 0u);
+    CHECK_EQ(r.core->stats().wb_issued_bytes, 0u);
+  }
+  r.verify();
+  CHECK(r.v.what.empty());
+  CHECK(r.core->table() != table);
+  CHECK(r.core->stats().clean_drops > 0);
 }
 
 TEST(dg_hotpin_host_swap_and_restart_order) {
@@ -6996,16 +7032,18 @@ TEST(dg_hotpin_host_swap_and_restart_order) {
     CHECK(r.v.what.empty());
   };
   for (int i = 0; i < 4; ++i) step(1);
-  for (int i = 0; i < 5; ++i) step(2);
+  for (int i = 0; i < 4; ++i) step(2);
   CHECK(r.core->home(2) == DgCore::Home::Host);
   CHECK_EQ(r.core->stats().wb_issued_bytes, 0u);
   CHECK(r.core->seed_order() == std::vector<uint32_t>({0, 2, 1, 3}));
   step(2);
   step(2);
-  CHECK(r.core->home(1) == DgCore::Home::Host);
+  CHECK(r.core->home(1) == DgCore::Home::File);
   CHECK(r.core->home(2) == DgCore::Home::Device);
-  CHECK_EQ(r.core->stats().clean_drops, 0u);
-  CHECK(r.core->stats().wb_issued_bytes > 0);
+  CHECK(r.core->block_of(2) >= 0);
+  CHECK_EQ(r.core->stats().clean_drops, 1u);
+  CHECK_EQ(r.core->stats().wb_issued_bytes, 0u);
+  CHECK_EQ(r.core->stats().expert_d2h_bytes, 0u);
 }
 
 TEST(dg_hotpin_multipart_hysteresis) {
@@ -7031,9 +7069,9 @@ TEST(dg_hotpin_multipart_hysteresis) {
     CHECK(r.v.what.empty());
   };
   for (int i = 0; i < 4; ++i) step(1);
-  // One count per distinct layer token, despite duplicate parts. Five
-  // hits tie the 1.25x threshold and leave the incumbent in place.
-  for (int i = 0; i < 5; ++i) {
+  // One count per distinct layer token, despite duplicate parts. The fifth
+  // hit crosses the 1.25x threshold against the decaying incumbent.
+  for (int i = 0; i < 4; ++i) {
     step(2);
     CHECK(r.core->slot_of(1) >= 0);
     CHECK(r.core->slot_of(2) < 0);
@@ -7043,7 +7081,7 @@ TEST(dg_hotpin_multipart_hysteresis) {
   CHECK(r.core->slot_of(1) < 0);
   CHECK(r.core->slot_of(2) >= 0);
   CHECK_EQ(r.core->stats().cold_bypass, 1u);
-  CHECK_EQ(r.core->stats().hot_protected_skips, 5u);
+  CHECK_EQ(r.core->stats().hot_protected_skips, 4u);
 }
 
 TEST(dg_hotpin_cold_scan_and_reuse) {
@@ -7123,8 +7161,7 @@ TEST(dg_hotpin_refills_pinned_capacity) {
   }
 }
 
-// The capped policy actually releases a promoted source at inclusive=0.
-// A later file read must reuse that block even with no initial spares.
+// Hotpin keeps a source shadow even at inclusive=0, reclaiming it on RAM pressure.
 TEST(dg_hotpin_refills_released_source) {
   const auto disk = disk_flags(32, 8, 12);
   ResRig r({32}, 8, 4, 0, true, &disk, 4, 3, 0, [](DgConfig& c) {
@@ -7138,11 +7175,39 @@ TEST(dg_hotpin_refills_released_source) {
     r.core->end_token({});
     r.verify();
     CHECK(r.v.what.empty());
-    CHECK_EQ(r.core->free_blocks(), id == 8 ? 1u : 0u);
+    CHECK_EQ(r.core->free_blocks(), 0u);
+    if (id == 8) CHECK_EQ(r.core->block_of(8), source);
   }
   CHECK_EQ(r.core->block_of(12), source);
   CHECK_EQ(r.core->file_units(), 20u);
   CHECK_EQ(r.core->stats().wb_issued_bytes, 0u);
+}
+
+TEST(dg_hotpin_failed_join_is_sticky) {
+  const auto disk = land_disk();
+  ResRig r({24, 24, 24}, 24, 8, 1, true, &disk, 4, 3, 0, [](DgConfig& c) {
+    land_tweak(4)(c);
+    c.hotpin = c.scored_auto = true;
+  });
+  r.t->set_eager(true);
+  r.t->set_async_reads(true, 5);
+  r.t->hold_reads({29});
+  r.core->begin_token(++r.seq);
+  serve_layer(r, 0, {0});
+  r.t->idle = true;
+  r.t->fail_read(1);
+  const uint32_t id = 5;
+  r.core->serve_prediction(1, &id, 1);
+  CHECK(r.core->home(29) == DgCore::Home::Landing);
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    bool rejected = false;
+    try { r.core->fetch(1, id, false); } catch (const ts::Error&) { rejected = true; }
+    CHECK(rejected);
+    CHECK(r.core->home(29) == DgCore::Home::File);
+  }
+  CHECK_EQ(r.core->stats().landing_failed, 1u);
+  CHECK_EQ(r.core->stats().disk_reads, 0u);
+  CHECK_EQ(r.core->stats().landing_promoted, 0u);
 }
 
 TEST(dg_hotpin_first_touch_landing) {

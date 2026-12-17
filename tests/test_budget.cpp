@@ -1581,15 +1581,17 @@ TEST(library_landing_blocks) {
     ++three;
     const uint64_t land = 10 * k.in.unit_bytes;
     CHECK_EQ(b.lib_landing_bytes, land);
-    CHECK_EQ(b.lib_host_bytes, a.lib_host_bytes + land);
-    CHECK_EQ(b.host_fixed_bytes, a.host_fixed_bytes + land);
+    CHECK_EQ(b.lib_bounce_readers, a.lib_bounce_readers + 10);
+    const uint64_t extra = land + b.lib_bounce_bytes - a.lib_bounce_bytes;
+    CHECK_EQ(b.lib_host_bytes, a.lib_host_bytes + extra);
+    CHECK_EQ(b.host_fixed_bytes, a.host_fixed_bytes + extra);
     if (!b.refused && b.pinned == a.pinned) {
       CHECK_EQ(b.pinned_peak_bytes, a.pinned_peak_bytes + land);
-      CHECK_EQ(b.need_host_bytes, a.need_host_bytes + land);
+      CHECK_EQ(b.need_host_bytes, a.need_host_bytes + extra);
     }
     if (k.in.ram_total_bytes && !a.refused && !b.refused) {
-      CHECK_EQ(b.room_bytes + land, a.room_bytes);
-      CHECK(b.pinned + 10 >= a.pinned && b.pinned <= a.pinned);  // each landing block is a pinned unit fewer
+      CHECK_EQ(b.room_bytes + extra, a.room_bytes);
+      CHECK(b.pinned + (extra + k.in.unit_bytes - 1) / k.in.unit_bytes >= a.pinned && b.pinned <= a.pinned);
     }
   }
   CHECK(three > 0);

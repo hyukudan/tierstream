@@ -1,6 +1,7 @@
 // Device-gated decode mode: layout and admission (dg_layout.hpp).
 
 #include "dg_layout.hpp"
+#include "tierstream/lease.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -122,7 +123,7 @@ DgHostBytes dg_host_bytes(uint32_t gated, uint64_t unit_bytes, uint64_t part_max
     return (add_ck(v, max_align - 1, "the bounce buffer") / max_align) * max_align;
   };
   h.bounce = std::max<uint64_t>(aligned_up(want), mul_ck(4, max_align, "the bounce buffer"));
-  h.bounce_readers = 1 + (disk_queue > 1 ? disk_queue : 0);
+  h.bounce_readers = 1 + (disk_queue > 1 ? disk_queue + hint_readers(landing_blocks) : 0);
   if (h.bounce_readers > 1) {
     const uint64_t cover = aligned_up(add_ck(part_max, 2 * max_align, "the bounce buffer"));
     h.bounce = std::max<uint64_t>(std::min(h.bounce, cover), mul_ck(4, max_align, "the bounce buffer"));

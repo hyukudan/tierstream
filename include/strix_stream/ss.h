@@ -395,11 +395,9 @@ typedef struct ss_options {
    * layer's demand was served (landed: its block free at once; still queued: cancelled, no read; running: when its read
    * ends, never promoted), and a prediction for a layer already served this token is not issued; so a few layers' worth
    * of blocks serve every layer. dg_landing_ttl = N >= 1: an undemanded landing survives its layer and goes back to its
-   * file at the boundary once N tokens did not demand it. Either way no copy; a failed landing read only frees its
-   * block. Landing reads queue on the read pool behind
-   * every demand read not started yet, and start only while fewer than dg_landing_max_queued reads run (0 = 1, at most
-   * 64; per drive in the design, bounded here over all drives together: the pool does not see the drives; with
-   * dg_landing_chunk below: landing reads, one disk reader kept free of them). Counters: ss_dg_stats.landing_*.
+   * file at the boundary once N tokens did not demand it. A failed Hotpin landing propagates the error on demand.
+   * Dedicated landing workers leave all dg_disk_queue readers available to demand. dg_landing_max_queued
+   * limits active hints (0 = 1, bounded by the landing blocks and 24). A demand joins the same block.
    * dg_landing_max_queued / dg_landing_ttl / dg_landing_chunk without dg_landing_blocks refuse the open. */
   uint32_t dg_landing_blocks;
   uint32_t dg_landing_max_queued;
@@ -407,15 +405,9 @@ typedef struct ss_options {
   uint32_t reserved10; /* explicit padding (never read) */
   /* appended (SS_DG_LANDING_YIELD below): a landing read runs as a sequence of chunks of at most dg_landing_chunk
    * bytes (0 = 4 MiB, the default; else a multiple of 4096; never across two of the unit's parts; on a striped session
-   * that re-checks whole stripe chunks as they are read (verify_mode ALWAYS) whole stripe chunks, at least one). Between
-   * two chunks, with a demand read queued and no idle disk reader, it gives its reader to that read and resumes later
-   * with its progress kept (ss_dg_stats.landing_yields); a demand of a unit whose landing read is part-way runs the rest of it as a demand
-   * read (never yielding); a landing dropped at its target layer stops at its next chunk (landing_aborted_bytes). The
-   * same bytes land in the same block and the unit's hash is checked as for a whole read (fed chunk by chunk). With
-   * chunks, at most dg_landing_max_queued landing reads run and one disk reader stays free of them (at most
-   * dg_disk_queue - 1 run). 0xFFFFFFFF = the behaviour before, exactly: each landing read is one whole-unit read that
-   * never yields, and one starts only while fewer than dg_landing_max_queued reads run (demand and landing together;
-   * no reader reserved). */
+   * that re-checks whole stripe chunks as they are read (verify_mode ALWAYS) whole stripe chunks, at least one).
+   * A dropped landing stops at the next chunk boundary. Promotion retains all progress. The final hash
+   * is checked as for a whole read. 0xFFFFFFFF selects a single, non-preemptible whole-unit read. */
   uint32_t dg_landing_chunk;
   uint32_t reserved11; /* explicit padding (never read) */
   /* appended, bank-served file reads kept in RAM (SS_DG_BANK_KEEP below): 1 = a demand miss of a file-homed unit
@@ -902,6 +894,7 @@ typedef struct ss_dg_stats {
   /* DG_HOTPIN (default on for scored file tiers). Demand-only admission counters. */
   uint64_t cold_bypass, ram_promotions, hot_protected_skips;
   uint64_t free_host_blocks;  /* unused pinned home blocks at the last fold, excluding staging and landing */
+  uint64_t expert_d2h_bytes;
 } ss_dg_stats;
 SS_API ss_status ss_stats_dg_sized(const ss_ctx* c, ss_dg_stats* out, uint32_t size);
 static inline ss_status ss_stats_dg(const ss_ctx* c, ss_dg_stats* out) {

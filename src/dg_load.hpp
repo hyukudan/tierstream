@@ -6,6 +6,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <list>
+#include "tierstream/lease.hpp"
 #include <exception>
 #include <functional>
 #include <memory>
@@ -205,24 +207,14 @@ class DgDepthCtl {
   std::vector<Decision> ring_;
 };
 
-// The three-tier file reads in flight (dg_disk_queue): `threads` workers run the submitted reads, oldest first. wait()
-// blocks until that read finished, rethrows its error and returns its own time in ns; every handle is waited for
-// exactly once. Destruction drops the reads not started, stops a chunked one at its next chunk and waits for the
-// running ones.
-// Landing reads (dg_landing_blocks) wait in a second queue: a worker takes one only while no demand read is queued and
-// (reserve) fewer than landing_cap landing reads run and one reader stays free of them (at most threads - 1 landing
-// reads at once; one thread: a landing read only while nothing else runs); without reserve (dg_landing_chunk
-// 0xFFFFFFFF: the scheduler before) fewer than landing_cap reads run, demand and landing together. The pool does not
-// know the drives: landing_cap (dg_landing_max_queued) bounds the reads of all of them together. A chunked landing
-// read (submit_steps) runs one chunk per step: between two chunks, with a demand read queued that no idle worker takes
-// (more queued than idle workers), it yields its worker (back at the FRONT of the landing queue, its progress kept:
-// landing_yields) and the worker takes the demand read; a whole landing read (submit_indexed) is never preempted. A wait() for a landing read
-// makes it a demand: still queued (never started or part-way) it moves to the back of the demand queue, running it no
-// longer yields, and it runs to its end. cancel() drops one in the landing queue (never started, or yielded part-way);
-// abort() stops one at its next chunk.
+// Production landings have dedicated readers and bounce buffers after the
+// demand worker range. With zero isolated readers the legacy shared-worker
+// mode remains available (including chunk-boundary yields). Jobs have stable
+// handles until cancel or wait. Promotion splices the queued job in O(1) or
+// refunds a running hint credit without restarting the read.
 class DgReadPool {
  public:
-  explicit DgReadPool(uint32_t threads, uint32_t landing_cap = 1, bool reserve = true);
+  explicit DgReadPool(uint32_t threads, uint32_t landing_cap = 1, bool reserve = true, uint32_t isolated = 0);
   ~DgReadPool();
   DgReadPool(const DgReadPool&) = delete;
   DgReadPool& operator=(const DgReadPool&) = delete;
@@ -244,6 +236,7 @@ class DgReadPool {
   // (`end` is filled before an error is rethrown; an aborted read waited for without `end` throws SS_E_IO: its bytes
   // are partial)
   uint64_t wait(void* handle, End* end = nullptr);
+  void promote(void* handle);
   bool done(void* handle);  // finished (wait would not block)
   // A landing read in the landing queue (never started, or yielded part-way) is removed: true, and the handle is gone
   // (never waited for; nothing writes into its destination any more; `end`: a part-way one's bytes not read and its
@@ -262,6 +255,7 @@ class DgReadPool {
   Counts counts();
   bool can_land() {
     std::lock_guard<std::mutex> lk(mu_);
+    if (isolated_) return queue_.size() <= 4 && landing_.size() + landing_running_ < landing_cap_;
     // No backlog, and leave capacity for another demand even at adaptive depth.
     return queue_.empty() && landing_.empty() && running_ + 1 < limit_ &&
            (reserve_ ? landing_running_ : running_) < landing_cap_;
@@ -279,6 +273,11 @@ class DgReadPool {
 
  private:
   struct Job {
+    size_t index = 0;
+    ReadLease lease;
+    ReadPromotion promotion;
+    std::list<Job*>::iterator position;
+    bool queued = false;
     std::function<void(uint32_t)> read;
     std::function<uint64_t(uint32_t)> step;  // chunked (read empty)
     std::exception_ptr error;
@@ -290,20 +289,25 @@ class DgReadPool {
   };
   void work(uint32_t worker);
   void* push(std::unique_ptr<Job> j);
+  std::unique_ptr<Job> release_job(Job* p) noexcept;
   std::mutex mu_;
   std::condition_variable cv_, done_cv_;
   bool landing_ready() const {
+    if (isolated_ && !landing_.empty() && landing_.front()->lease.traffic == ReadClass::Background)
+      return queue_.empty() && running_ == landing_running_ && running_ < 2 && !running_hints_;
+    if (isolated_) return !landing_.empty() && queue_.size() <= 4 && landing_running_ < landing_cap_;
     if (!queue_.empty() || landing_.empty()) return false;
     if (!reserve_) return running_ < landing_cap_;
     if (threads_n_ <= 1) return running_ == 0;
     return landing_running_ < landing_cap_ && landing_running_ + 1 < threads_n_;
   }
-  std::deque<Job*> queue_, landing_;  // demand reads, landing reads
+  std::list<Job*> queue_, landing_;  // demand reads, landing reads
   std::vector<std::unique_ptr<Job>> jobs_;  // submitted, not waited for yet
   uint32_t running_ = 0, landing_running_ = 0, landing_cap_ = 1, threads_n_ = 1;
+  uint32_t isolated_ = 0, running_hints_ = 0;
   bool stop_ = false, reserve_ = true;
   // dg_disk_queue_adapt: demand reads run only while fewer than limit_ run; the busy period being measured
-  bool demand_ready() const { return !queue_.empty() && running_ < limit_; }
+  bool demand_ready() const { return !queue_.empty() && (isolated_ || running_ < limit_); }
   std::unique_ptr<DgDepthCtl> ctl_;
   uint32_t limit_ = 1;
   bool busy_ = false;

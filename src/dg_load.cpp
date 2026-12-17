@@ -688,11 +688,12 @@ uint32_t DgDepthCtl::on_busy(uint64_t reads, uint64_t bytes, uint64_t ns) {
 
 std::vector<DgDepthCtl::Decision> DgDepthCtl::ring() const { return ring_; }
 
-DgReadPool::DgReadPool(uint32_t threads, uint32_t landing_cap, bool reserve)
-    : landing_cap_(std::max<uint32_t>(landing_cap, 1)), threads_n_(std::max<uint32_t>(threads, 1)), reserve_(reserve),
+DgReadPool::DgReadPool(uint32_t threads, uint32_t landing_cap, bool reserve, uint32_t isolated)
+    : landing_cap_(std::max<uint32_t>(landing_cap, 1)), threads_n_(std::max<uint32_t>(threads, 1)), isolated_(isolated), reserve_(reserve),
       limit_(threads_n_) {
   try {
-    for (uint32_t i = 0; i < threads_n_; ++i) threads_.emplace_back([this, i] { work(i); });
+    if (isolated_) landing_cap_ = std::min(landing_cap_, isolated_);
+    for (uint32_t i = 0; i < threads_n_ + isolated_; ++i) threads_.emplace_back([this, i] { work(i); });
   } catch (...) {
     {
       std::lock_guard<std::mutex> lk(mu_);
@@ -719,28 +720,37 @@ DgReadPool::~DgReadPool() {
 void DgReadPool::work(uint32_t worker) {
   for (;;) {
     Job* j = nullptr;
+    ReadLease lease;
     {
       std::unique_lock<std::mutex> lk(mu_);
-      cv_.wait(lk, [&] { return stop_ || demand_ready() || landing_ready(); });
+      const bool hint_worker = worker >= threads_n_;
+      cv_.wait(lk, [&] {
+        if (isolated_) return stop_ || (hint_worker ? landing_ready() : demand_ready());
+        return stop_ || demand_ready() || landing_ready();
+      });
       if (stop_) return;
-      std::deque<Job*>& q = demand_ready() ? queue_ : landing_;  // a queued demand read first
+      auto& q = !hint_worker && demand_ready() ? queue_ : landing_;  // a queued demand read first
       j = q.front();
       q.pop_front();
+      j->queued = false;
+      lease = j->lease;
       ++running_;
       if (j->landing) ++landing_running_;
+      if (j->lease.traffic == ReadClass::Hint) ++running_hints_;
       if (ctl_ && !busy_) {  // dg_disk_queue_adapt: a busy period begins
         busy_ = true;
         busy_t0_ = std::chrono::steady_clock::now();
         busy_reads_ = busy_bytes_ = 0;
       }
       j->started = true;
-      if (landing_ready()) cv_.notify_one();  // (the demand queue emptied: a yielded landing read may resume)
+      if (landing_ready()) cv_.notify_all();  // (the demand queue emptied: a yielded landing read may resume)
     }
     for (;;) {  // a whole read once; a chunked one chunk by chunk until it ends, stops or yields
       const auto t0 = std::chrono::steady_clock::now();
       std::exception_ptr error;
       uint64_t left = 0;
       try {
+        ReadScope scope(lease);
         if (j->step) left = j->step(worker);
         else j->read(worker);
       } catch (...) {
@@ -759,16 +769,19 @@ void DgReadPool::work(uint32_t worker) {
         if (!left || error || stop) {
           j->done = true;
           j->aborted = stop;
-        } else if (j->landing && queue_.size() > threads_n_ - running_) {
+        } else if (!isolated_ && j->landing && queue_.size() > threads_n_ - running_) {
           // a demand read no idle worker takes waits: this worker takes it, j resumes later
           ++j->yields;
-          landing_.push_front(j);
+          j->position = landing_.insert(landing_.begin(), j);
+          j->queued = true;
         } else {
+          lease = j->lease;
           more = true;
         }
         if (!more) {
           --running_;
           if (j->landing) --landing_running_;
+          if (j->lease.traffic == ReadClass::Hint) --running_hints_;
           if (ctl_ && busy_ && j->done) {  // dg_disk_queue_adapt: measured; idle again ends the busy period
             ++busy_reads_;
             busy_bytes_ += j->bytes;
@@ -786,7 +799,7 @@ void DgReadPool::work(uint32_t worker) {
       }
       if (more) continue;
       done_cv_.notify_all();
-      if (landings || demands) cv_.notify_one();  // (a landing read, or a demand read held by the depth, may start)
+      if (landings || demands) cv_.notify_all();  // (a landing read, or a demand read held by the depth, may start)
       break;
     }
   }
@@ -797,10 +810,19 @@ void* DgReadPool::push(std::unique_ptr<Job> j) {
   {
     std::lock_guard<std::mutex> lk(mu_);
     jobs_.reserve(jobs_.size() + 1);  // nothing can fail once the job is queued
-    (p->landing ? landing_ : queue_).push_back(p);
+    p->lease = current_read;
+    if (p->landing && isolated_) p->lease.promotion = &p->promotion;
+    if (p->landing && p->lease.traffic == ReadClass::Demand) p->lease.traffic = ReadClass::Hint;
+    auto& q = p->landing ? landing_ : queue_;
+    auto at = q.end();
+    if (p->lease.traffic == ReadClass::Background) p->lease.deadline = ReadClock::time_point::max();
+    while (at != q.begin() && (*std::prev(at))->lease.deadline > p->lease.deadline) --at;
+    p->position = q.insert(at, p);
+    p->queued = true;
+    p->index = jobs_.size();
     jobs_.push_back(std::move(j));
   }
-  cv_.notify_one();
+  cv_.notify_all();
   return p;
 }
 
@@ -824,19 +846,29 @@ void* DgReadPool::submit_steps(std::function<uint64_t(uint32_t)> step, uint64_t 
   return push(std::move(j));
 }
 
+// mu_ held. Moving the owning pointer leaves worker handles stable.
+std::unique_ptr<DgReadPool::Job> DgReadPool::release_job(Job* p) noexcept {
+  const size_t i = p->index;
+  auto result = std::move(jobs_[i]);
+  if (i + 1 != jobs_.size()) {
+    jobs_[i] = std::move(jobs_.back());
+    jobs_[i]->index = i;
+  }
+  jobs_.pop_back();
+  return result;
+}
+
 bool DgReadPool::cancel(void* handle, End* end) noexcept {
   std::lock_guard<std::mutex> lk(mu_);
-  const auto q = std::find(landing_.begin(), landing_.end(), static_cast<Job*>(handle));
-  if (q == landing_.end()) return false;
-  landing_.erase(q);
-  const auto it =
-      std::find_if(jobs_.begin(), jobs_.end(), [&](const std::unique_ptr<Job>& x) { return x.get() == handle; });
+  auto* p = static_cast<Job*>(handle);
+  if (!p->landing || !p->queued) return false;
+  landing_.erase(p->position);
   if (end) {
     *end = End{};
-    end->yields = (*it)->yields;
-    if ((*it)->started) end->aborted_bytes = (*it)->left;  // (yielded part-way: the rest is never read)
+    end->yields = p->yields;
+    if (p->started) end->aborted_bytes = p->left;  // (yielded part-way: the rest is never read)
   }
-  jobs_.erase(it);  // (not running: nothing writes for it any more)
+  release_job(p);  // (not running: nothing writes for it any more)
   return true;
 }
 
@@ -845,12 +877,12 @@ void DgReadPool::abort(void* handle) noexcept {
   {
     std::lock_guard<std::mutex> lk(mu_);
     if (p->done || !p->landing) return;  // finished, or a demand now
-    const auto q = std::find(landing_.begin(), landing_.end(), p);
-    if (q == landing_.end()) {  // running: stops at its next chunk (a whole read at its end)
+    if (!p->queued) {  // running: stops at its next chunk (a whole read at its end)
       p->stop = true;
       return;
     }
-    landing_.erase(q);  // queued: stopped now, nothing (more) read
+    p->queued = false;
+    landing_.erase(p->position);  // queued: stopped now, nothing (more) read
     p->done = true;
     p->aborted = true;
   }
@@ -862,26 +894,32 @@ bool DgReadPool::done(void* handle) {
   return static_cast<Job*>(handle)->done;
 }
 
+void DgReadPool::promote(void* handle) {
+  Job* p = static_cast<Job*>(handle);
+  std::lock_guard<std::mutex> lk(mu_);
+  if (p->landing && !p->stop && !p->done) {  // a landing read needed now: a demand (an aborted one is only ended)
+    if (p->queued) {
+      p->lease = {ReadClass::Demand, ReadClock::now()};
+      queue_.splice(isolated_ ? queue_.begin() : queue_.end(), landing_, p->position);
+    } else {  // running: it no longer yields, and no longer counts as a landing read
+      p->promotion.join();
+      --landing_running_;
+      if (p->lease.traffic == ReadClass::Hint) --running_hints_;
+      p->lease = {ReadClass::Demand, ReadClock::now()};
+    }
+    p->landing = false;
+    cv_.notify_all();
+  }
+}
+
 uint64_t DgReadPool::wait(void* handle, End* end) {
   Job* p = static_cast<Job*>(handle);
+  promote(handle);
   std::unique_ptr<Job> j;
   {
     std::unique_lock<std::mutex> lk(mu_);
-    if (p->landing && !p->stop && !p->done) {  // a landing read needed now: a demand (an aborted one is only ended)
-      const auto q = std::find(landing_.begin(), landing_.end(), p);
-      if (q != landing_.end()) {  // queued (never started, or yielded part-way): behind the demand reads queued
-        landing_.erase(q);
-        queue_.push_back(p);
-      } else {  // running: it no longer yields, and no longer counts as a landing read
-        --landing_running_;
-      }
-      p->landing = false;
-      cv_.notify_one();
-    }
     done_cv_.wait(lk, [&] { return p->done; });
-    auto it = std::find_if(jobs_.begin(), jobs_.end(), [&](const std::unique_ptr<Job>& x) { return x.get() == p; });
-    j = std::move(*it);
-    jobs_.erase(it);
+    j = release_job(p);
   }
   if (end) {  // (a failed read too: its yields)
     *end = End{};
