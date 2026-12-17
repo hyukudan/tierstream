@@ -18,6 +18,98 @@
 #include <unistd.h>
 #endif
 
+#if defined(__linux__) && defined(STRIX_TS_HAVE_IO_URING)
+#include <algorithm>
+#include <cstdlib>
+#include <liburing.h>
+#include <map>
+#include <thread>
+#include <mutex>
+
+namespace ts {
+namespace {
+struct DriveRing {
+  static constexpr unsigned depth = 16;
+  static constexpr unsigned chunk = 1u << 20;
+  std::mutex mutex;
+  io_uring ring{};
+  bool ready = io_uring_queue_init(depth, &ring, 0) == 0;
+
+  ~DriveRing() {
+    if (ready) io_uring_queue_exit(&ring);
+  }
+
+  bool batch(int fd, char* dst, unsigned bytes, uint64_t offset) {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (!ready) return false;
+    unsigned count = 0;
+    for (unsigned pos = 0; pos < bytes; pos += chunk) {
+      auto* sqe = io_uring_get_sqe(&ring);
+      if (!sqe) break;
+      unsigned len = std::min(chunk, bytes - pos);
+      io_uring_prep_read(sqe, fd, dst + pos, len, offset + pos);
+      sqe->user_data = len;
+      ++count;
+    }
+
+    unsigned submitted = 0;
+    while (submitted < count) {
+      int rc = io_uring_submit(&ring);
+      if (rc == -EINTR) continue;
+      if (rc <= 0) break;
+      submitted += unsigned(rc);
+    }
+
+    // Completions can arrive out of order. Drain even after a short read or
+    // partial submission before letting pread or the caller reuse these pages.
+    bool complete = submitted == (bytes + chunk - 1) / chunk;
+    bool usable = complete;
+    while (submitted) {
+      io_uring_cqe* cqe = nullptr;
+      int rc = io_uring_wait_cqes(&ring, &cqe, submitted, nullptr, nullptr);
+      if (rc == -EINTR) continue;
+      if (rc < 0) {
+        // With a plain ring, submitted reads publish CQEs without another enter.
+        usable = false;
+        while (io_uring_peek_cqe(&ring, &cqe) != 0) std::this_thread::yield();
+      }
+      if (cqe->res < 0) usable = false;
+      if (cqe->res != int(cqe->user_data)) complete = false;
+      io_uring_cqe_seen(&ring, cqe);
+      --submitted;
+    }
+    if (!usable) {
+      io_uring_queue_exit(&ring);
+      ready = false;
+    }
+    return complete;
+  }
+};
+
+DriveRing& drive_ring(uint64_t device) {
+  static std::mutex mutex;
+  static std::map<uint64_t, DriveRing> rings;
+  std::lock_guard<std::mutex> lock(mutex);
+  return rings[device];
+}
+}  // namespace
+
+bool ring_read(uint64_t device, int fd, void* dst, uint64_t n, uint64_t offset) {
+  // A single SQE provides no parallelism. Keep small reads on the reader pool.
+  if (n <= DriveRing::chunk || ((uintptr_t(dst) | n | offset) & 4095)) return false;
+  const char* setting = std::getenv("STRIX_TS_IO_URING");
+  if (setting && std::strcmp(setting, "0") == 0) return false;
+  auto& drive = drive_ring(device);
+  for (uint64_t pos = 0; pos < n;) {
+    unsigned bytes = unsigned(std::min<uint64_t>(n - pos, DriveRing::depth * DriveRing::chunk));
+    if (!drive.batch(fd, static_cast<char*>(dst) + pos, bytes, offset + pos)) return false;
+    pos += bytes;
+  }
+  return true;
+}
+}  // namespace ts
+#endif
+
 namespace ts {
 
 #if defined(_WIN32)
@@ -110,6 +202,9 @@ File::File(const std::string& path, bool direct) : path_(path), dirs_(std::make_
     ::close(fd);
     fail(SS_E_IO, "stat " + path + ": " + std::strerror(errno));
   }
+#ifdef __linux__
+  device_ = uint64_t(st.st_dev);
+#endif
   fd_ = fd;
   direct_ = direct;
   size_ = uint64_t(st.st_size);
@@ -124,6 +219,9 @@ FileIdentity File::identity() const { return identity_of_fd(fd_, path_); }
 uint64_t File::pread(void* dst, uint64_t n, uint64_t offset) const {
   uint64_t done = 0;
   char* p = static_cast<char*>(dst);
+#if defined(__linux__) && defined(STRIX_TS_HAVE_IO_URING)
+  if (direct_ && ring_read(device_, fd_, dst, n, offset)) return n;
+#endif
   while (done < n) {
     size_t want = size_t(n - done > (uint64_t(1) << 30) ? (uint64_t(1) << 30) : n - done);
     ssize_t got = ::pread(fd_, p + done, want, off_t(offset + done));

@@ -68,6 +68,31 @@ add_library(tierstream STATIC
   src/ts_api.cpp)
 target_include_directories(tierstream PUBLIC include PRIVATE src)
 target_link_libraries(tierstream PUBLIC Threads::Threads)
+option(STRIX_TS_IO_URING "Use liburing for Linux direct reads when available" ON)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND STRIX_TS_IO_URING)
+  find_path(URING_INCLUDE_DIR liburing.h)
+  find_library(URING_LIBRARY uring)
+  if(URING_INCLUDE_DIR AND URING_LIBRARY)
+    include(CheckCXXSourceCompiles)
+    include(CMakePushCheckState)
+    cmake_push_check_state(RESET)
+    set(CMAKE_REQUIRED_INCLUDES "${URING_INCLUDE_DIR}")
+    set(CMAKE_REQUIRED_LIBRARIES "${URING_LIBRARY}")
+    check_cxx_source_compiles("#include <liburing.h>
+      int main() {
+        io_uring ring{};
+        io_uring_sqe sqe{};
+        io_uring_prep_read(&sqe, 0, nullptr, 0, 0);
+        return io_uring_queue_init(16, &ring, 0);
+      }" STRIX_TS_HAVE_IO_URING)
+    cmake_pop_check_state()
+    if(STRIX_TS_HAVE_IO_URING)
+      target_compile_definitions(tierstream PRIVATE STRIX_TS_HAVE_IO_URING=1)
+      target_include_directories(tierstream PRIVATE "${URING_INCLUDE_DIR}")
+      target_link_libraries(tierstream PRIVATE "${URING_LIBRARY}")
+    endif()
+  endif()
+endif()
 target_link_libraries(tierstream PUBLIC ${CMAKE_DL_LIBS})  # device profiles load HIP / CUDA / NVML at run time
 if(WIN32)
   target_link_libraries(tierstream PUBLIC avrt winmm bcrypt)  # service thread boost and incremental SHA-256
@@ -222,12 +247,13 @@ if(TS_TESTS)
   target_link_libraries(ts-test-read-bench PRIVATE tierstream)
   add_test(NAME read-bench COMMAND ts-test-read-bench $<TARGET_FILE:ts-read-bench>)
   set_tests_properties(read-bench PROPERTIES TIMEOUT 60)
-  foreach(t core runtime recipe exclusive readahead snapshot mfile source-file)
+  foreach(t core runtime recipe exclusive readahead snapshot mfile source-file strix-ep2)
     string(REPLACE "-" "_" f ${t})
     add_executable(ts-test-${t} tests/test_${f}.cpp)
     target_include_directories(ts-test-${t} PRIVATE src)
     target_link_libraries(ts-test-${t} PRIVATE tierstream)
   endforeach()
+  add_test(NAME strix-ep2 COMMAND ts-test-strix-ep2)
   add_test(NAME core COMMAND ts-test-core)
   add_test(NAME runtime COMMAND ts-test-runtime)
   add_test(NAME recipe COMMAND ts-test-recipe WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})

@@ -35,6 +35,9 @@ class File {
   void* h_ = nullptr;
 #else
   int fd_ = -1;
+#ifdef __linux__
+  uint64_t device_ = 0;
+#endif
 #endif
 };
 

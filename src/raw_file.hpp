@@ -10,6 +10,11 @@
 
 namespace ts {
 
+#if defined(__linux__) && defined(STRIX_TS_HAVE_IO_URING)
+// False means retry with pread. No outstanding writes to dst on return.
+bool ring_read(uint64_t device, int fd, void* dst, uint64_t n, uint64_t offset);
+#endif
+
 struct FileIdentity {
   uint64_t volume = 0, index = 0, size = 0, mtime = 0, ctime = 0;
   bool operator==(const FileIdentity& o) const {
@@ -106,6 +111,9 @@ class RawFile {
   void* h_ = nullptr;
 #else
   int fd_ = -1;
+#ifdef __linux__
+  uint64_t device_ = 0;
+#endif
 #endif
 };
 

@@ -616,6 +616,9 @@ RawFile::RawFile(const std::string& path, bool direct, bool bound) : path_(path)
     ::close(fd);
     fail(SS_E_IO, "not a regular file: " + path);
   }
+#ifdef __linux__
+  device_ = uint64_t(st.st_dev);
+#endif
   fd_ = fd;
   direct_ = direct;
   size_ = uint64_t(st.st_size);
@@ -636,6 +639,9 @@ FileIdentity RawFile::identity() const { return identity_of_fd(fd_, path_); }
 uint64_t RawFile::read(void* dst, uint64_t n, uint64_t offset) const {
   uint64_t done = 0;
   char* p = static_cast<char*>(dst);
+#if defined(__linux__) && defined(STRIX_TS_HAVE_IO_URING)
+  if (direct_ && ring_read(device_, fd_, dst, n, offset)) return n;
+#endif
   while (done < n) {
     size_t want = size_t(std::min<uint64_t>(n - done, uint64_t(1) << 30));
     ssize_t got = ::pread(fd_, p + done, want, off_t(offset + done));
