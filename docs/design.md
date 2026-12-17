@@ -16,7 +16,7 @@ tier (the planner rule of §5).
 - the resident set and its admission policy;
 - prefetch (certain and speculative);
 - the file → staging → device path;
-- the H2D copy stream and its events;
+- the H2D copy streams and their events;
 - unit tables;
 - stats.
 
@@ -203,7 +203,7 @@ Exclusive mechanics:
 - **Promotion.** A miss admitted into a slot is copied from its block (or its file). At `ss_end` its block goes to
   the free list; it is reusable from the next forward.
 - **Eviction.** Admission caps its evictions at the free blocks of the victims' size. Each victim is copied
-  device → host from its slot into a free block on a second copy stream (the write-back stream, the opposite PCIe
+  device → host from its slot into a free block on a separate stream (the write-back stream, the opposite PCIe
   direction), and the admitted unit's copy into that slot waits for the write-back. A miss past the cap is served
   from the stream ring and its victim stays (`deferred`): no unit ever falls back to its file. With no spare and full
   slots the cache cannot adapt (every miss from the ring) but stays covered.
@@ -261,6 +261,12 @@ that can be read from its file.
   must take them out of the host budget before placement.
 
 ### 3.7 Device-gated write-back scheduling
+
+CUDA alternates demand H2D submissions between two non-blocking streams. Each expert's parts, table entry and
+source-buffer event stay together. Before a layer or multipart ready signal, the primary stream waits on an event
+from the second stream if it carried work. This also orders deferred write-backs after both streams. Prefetch
+retains a separate stream with per-key waits. The service can submit a future landing after issuing demand reads
+when the pool has spare capacity, leaving at least one reader available for demand.
 
 In device-gated decode (README, "Device-gated decode") each boundary evicts least recently used experts into free
 pinned blocks. With `dg_wb_defer = 1` (the default) the boundary still chooses the victims, reserves their blocks and unpublishes
@@ -748,6 +754,11 @@ depths can.
 
 ### 4.1 Pinned host tier
 
+CUDA assigns each persistent or ring slot to one of two non-blocking H2D streams by slot parity. Readers submit
+directly without a shared copy mutex. All waits, pieces and events for a job use its slot's stream. This preserves
+write order on reuse, including speculative copies. At forward end the primary stream joins the other stream
+before recording persistent readiness and exclusive block reuse events.
+
 - Units the plan puts in the pinned tier are packed in model order into 1 GiB `cudaHostAlloc` chunks and filled at
   `ss_open`, read unbuffered from their files.
 - A pinned → device copy is issued at once, on the engine thread, onto the copy stream: the copy stream waits for the
@@ -1217,7 +1228,7 @@ counters, flags saying which apply) or `ss_stats_snapshot_json` (the same `strix
 | backend | status | notes |
 |---|---|---|
 | CPU | done, tested | host memory, unified; the reference for the in-place path |
-| CUDA | built and GPU-tested, `ts-test-cuda` | VRAM pool and rings, `cudaHostAlloc` tier and staging, one non-blocking copy stream for H2D: one DMA engine reaches 31-32.5 GB/s and a second H2D stream adds nothing (spec-rtx-prefill §2.1); exclusive mode adds a write-back (D2H) stream |
+| CUDA | built and GPU-tested, `ts-test-cuda` | VRAM pool and rings, `cudaHostAlloc` tier and staging, two non-blocking H2D streams; exclusive mode adds a write-back (D2H) stream |
 | HIP | built and GPU-tested on Strix Halo (gfx1151), `-DTS_HIP=ON` | unified: slots are mapped host memory, misses are read in place from local NVMe; exclusive mode is refused |
 
 CUDA device-gated decode is merged and opt-in; its GPU tests and the DeepSeek full-model bit-for-bit and

@@ -135,6 +135,8 @@ class DeviceTransport final : public DgTransport {
       int lo = 0, hi = 0;
       ck(cudaDeviceGetStreamPriorityRange(&lo, &hi), "cudaDeviceGetStreamPriorityRange");
       ck(cudaStreamCreateWithPriority(&s_[kDem], cudaStreamNonBlocking, hi), "cudaStreamCreate (demand)");
+      ck(cudaStreamCreateWithPriority(&s_[kDemB], cudaStreamNonBlocking, hi), "cudaStreamCreate (demand B)");
+      ck(cudaEventCreateWithFlags(&demand_ev_, cudaEventDisableTiming), "cudaEventCreate (demand join)");
       ck(cudaStreamCreateWithPriority(&s_[kPf], cudaStreamNonBlocking, lo), "cudaStreamCreate (prefetch)");
       ck(cudaStreamCreateWithFlags(&s_[kD2h], cudaStreamNonBlocking), "cudaStreamCreate (write-back)");
       ck(cudaHostAlloc(reinterpret_cast<void**>(&table_pin_), size_t(x_.keys ? x_.keys : 1) * 4, cudaHostAllocPortable),
@@ -142,11 +144,14 @@ class DeviceTransport final : public DgTransport {
     } catch (...) {  // the destructor does not run for a throwing constructor
       for (cudaStream_t s : s_)
         if (s) cudaStreamDestroy(s);
+      if (demand_ev_) cudaEventDestroy(demand_ev_);
       if (table_pin_) cudaFreeHost(table_pin_);
       throw;
     }
   }
+  void* demand_fence() override { return demand_ev_; }
   ~DeviceTransport() override {
+    cudaEventDestroy(demand_ev_);
     if (table_pin_) cudaFreeHost(table_pin_);
     for (cudaEvent_t e : dma_a_)
       if (e) cudaEventDestroy(e);
@@ -178,9 +183,13 @@ class DeviceTransport final : public DgTransport {
   // which: 0 before the layer's first demand copy, 2 after the first fetched unit's copies, 1 after the ready.
   void diag_mark(uint32_t g, int which) override {
     if (g >= dma_a_.size()) return;
+    if (which == 2) join_demand();
     cudaEvent_t e = which == 0 ? dma_a_[g] : which == 2 ? dma_f_[g] : dma_b_[g];
     ck(cudaEventRecord(e, s_[kDem]), "cudaEventRecord (dma)");
-    if (which == 0) dma_used_[g] = 1;
+    if (which == 0) {
+      wait(kDemB, e);
+      dma_used_[g] = 1;
+    }
     if (which == 2) dma_used_[g] = 2;
   }
   // The boundary (no device calls): the write-back end event of the previous boundary becomes the one the token just
@@ -321,11 +330,7 @@ class DeviceTransport final : public DgTransport {
   // landings: the same read on the pool's landing queue (behind every demand read not started yet), in chunks that
   // yield to demand reads (landing_steps) or whole
   bool disk_idle() override {
-    if (!pool) return false;
-    const auto n = pool->counts();
-    // Even in whole-read mode leave a reader available for demand.
-    return !n.queued && !n.landing_queued && n.running == n.landing_running &&
-           n.landing_running + 1 < x_.disk_queue;
+    return pool && pool->can_land();
   }
   void* read_landing_begin(uint32_t key, int32_t block) override {
     if (!pool) return DgTransport::read_landing_begin(key, block);
@@ -414,7 +419,10 @@ class DeviceTransport final : public DgTransport {
     return true;
   }
   void event_sync(void* ev) override { ck(cudaEventSynchronize(static_cast<cudaEvent_t>(ev)), "cudaEventSynchronize"); }
-  void sync(Stream s) override { ck(cudaStreamSynchronize(s_[s]), "cudaStreamSynchronize"); }
+  void sync(Stream s) override {
+    if (s == kDem) join_demand();
+    ck(cudaStreamSynchronize(s_[s]), "cudaStreamSynchronize");
+  }
   // From pinned staging (as the reference, cache.cpp:552-556): a pageable source would stage through the driver's
   // own buffer on every boundary.
   void upload_table(const int32_t* t, uint32_t n) override {
@@ -439,7 +447,10 @@ class DeviceTransport final : public DgTransport {
     }
     sync(kDem);
   }
-  void gate(Stream s, void* ev) { wait(s, ev); }
+  void gate(Stream s, void* ev) {
+    wait(s, ev);
+    if (s == kDem) wait(kDemB, ev);
+  }
   std::vector<cudaEvent_t> dma_a_, dma_b_, dma_f_;
   std::vector<uint8_t> dma_used_;  // 0 unmarked, 1 marked, 2 marked with a first-fetch mark
   std::vector<double> dma_ms_, dma_first_ms_, wb_left_ms_;  // the last token's per-layer results (diag_collect)
@@ -462,7 +473,8 @@ class DeviceTransport final : public DgTransport {
   const std::vector<char*>& blocks_;
   char* staging_;
 #ifndef TS_DG_HIP
-  cudaStream_t s_[3] = {nullptr, nullptr, nullptr};
+  cudaStream_t s_[4]{};
+  cudaEvent_t demand_ev_ = nullptr;
   int32_t* table_pin_ = nullptr;  // keys entries
 #endif
   bool flush_ready_ = false;

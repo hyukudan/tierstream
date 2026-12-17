@@ -291,7 +291,7 @@ int32_t DgCore::take_stage() {
 // ---- three-tier: overlapped file misses ----
 // A file miss's fetch takes its slot and staging buffer and updates every host structure as a synchronous fetch does
 // (homes, the mirror table_, lists, counters); only the device work that needs the read's bytes waits here: the copy,
-// the entry, the staging buffer's event and a prefetch's event, enqueued in fetch order once the read ended. A read in
+// the entry, the staging buffer's event and a prefetch's event, enqueued together once the read ends. A read in
 // flight holds exactly: its key (Coming / Bank, the mirror's entry set, no write-back record: it came from its file),
 // its slot (out of the free list, or its bank slot), its staging buffer, and no event yet. An operation drains only
 // the reads whose key, slot, staging buffer or event it touches (targeted), and the demand reads at a public entry
@@ -311,12 +311,13 @@ void DgCore::copy_in(DgTransport::Stream s, uint32_t k, int32_t slot, int32_t sr
 
 void DgCore::finish_pending(const Pending& p) {
   Entry& x = e_[p.key];
-  copy_in(p.s, p.key, p.slot, p.stage);
+  const auto lane = p.prefetch ? p.s : t_->demand_stream();
+  copy_in(lane, p.key, p.slot, p.stage);
   if (hotpin() && uint32_t(p.stage) < c_.blocks) ++st_.ram_promotions;
   if (uint32_t(p.stage) >= c_.blocks) {  // (dg_bank_keep: a home block, held by its key until the bank releases it)
     void*& ev = stage_ev_[uint32_t(p.stage) - c_.blocks];  // the staging buffer is reusable once this copy landed
     if (!ev) ev = event();
-    t_->record(ev, p.s);
+    t_->record(ev, lane);
   }
   if (p.prefetch) {
     x.pf_done = event();
@@ -560,7 +561,7 @@ bool DgCore::rolling_land(uint32_t g, uint32_t unit) {
 
 bool DgCore::land(uint32_t k) {
   // Never queue advice behind demand or build up a backlog of speculative reads.
-  if (!pending_.empty() || !t_->disk_idle()) return false;
+  if (!t_->disk_idle()) return false;
   Entry& x = e_[k];
   reclaim_lands();
   if (free_lands_.empty()) {  // a prediction never displaces another landing
@@ -1447,10 +1448,11 @@ bool DgCore::fetch_impl(uint32_t g, uint32_t unit, bool prefetch, bool budgeted)
       if (filter && x.block >= 0) ++st_.ram_promotions;
       if (x.block >= 0) t_->h2h(land_block(x.land), x.block);
     }
-    copy_in(s, k, slot, land_block(x.land));
+    const auto lane = t_->demand_stream();
+    copy_in(lane, k, slot, land_block(x.land));
     void* ev = event();
     try {
-      t_->record(ev, s);
+      t_->record(ev, lane);
     } catch (...) {  // a copy may read the block with no event to free it after: the cache is poisoned (the device
       event_pool_.push_back(ev);  // failed; nothing reuses the block)
       reset_failed_ = true;
@@ -1463,7 +1465,7 @@ bool DgCore::fetch_impl(uint32_t g, uint32_t unit, bool prefetch, bool budgeted)
     --on_land_;
     ++st_.landing_promoted;
   } else {
-    copy_in(s, k, slot, x.block);
+    copy_in(prefetch ? s : t_->demand_stream(), k, slot, x.block);
   }
   x.rolling = false;
   if (x.home == Home::Host) hunlink(k);
@@ -1556,7 +1558,8 @@ void DgCore::use(uint32_t g, uint32_t unit, bool was_miss) {
 // Drain points: the start (a public entry point: the demand reads), cover() of a prefetch (the demand reads and that
 // key's), the end (drain_layer: its misses' reads and the reads of the prefetched units it routes, before its ready;
 // the other prefetch reads stay in flight).
-void DgCore::serve_demand(uint32_t g, const uint32_t* ids, uint32_t n, uint64_t mask) {
+void DgCore::serve_demand(uint32_t g, const uint32_t* ids, uint32_t n, uint64_t mask,
+                          const std::function<void()>& on_reads) {
   enter();
   const uint32_t nu = units(g);
   for (uint32_t i = 0; i < n; ++i)  // before any key is computed (the export kernel already aborted the token)
@@ -1597,6 +1600,11 @@ void DgCore::serve_demand(uint32_t g, const uint32_t* ids, uint32_t n, uint64_t 
       miss(ids[i]);
     }
   }
+  // Give future hints spare readers only after this layer has issued its misses.
+  if (!pending_.empty() && on_reads) on_reads();
+  // Submit completed demand copies before waiting for a slow landing or earlier disk read.
+  if (!late_.empty() || pending_.size() > 1)
+    end_reads([this](const Pending& p) { return !p.prefetch && t_->read_unit_done(p.handle); });
   for (uint32_t id : late_) miss(id);
   st_.covered += late_covered;  // (a repeated late miss: covered at its later occurrences, as any repeated miss)
   if (c_.landing_blocks && c_.landing_ttl == 0 && lm_g_ == kNone) {
@@ -1615,6 +1623,7 @@ void DgCore::serve_demand(uint32_t g, const uint32_t* ids, uint32_t n, uint64_t 
 void DgCore::signal(uint32_t g) {
   drain_demand();  // drain point: the demand reads' copies and entries enqueued before the ready (serve_demand's
                    // drain_layer also ended the routed prefetch reads)
+  t_->join_demand();
   if (lm_part_ != kNone) t_->signal_ready_part(lm_part_, seq_);
   else t_->signal_ready(g, seq_);
 }

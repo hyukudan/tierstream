@@ -502,6 +502,20 @@ TEST(dg_read_pool_demand_first) {
     CHECK(order == (std::vector<int>{0, 3, 1, 2}));
   }
   {  // four workers, cap 2: eight landing reads never run more than two at once
+    ts::DgReadPool pool(3, 2);
+    std::atomic<bool> release{false};
+    auto hold = [&](uint32_t) { while (!release.load()) std::this_thread::yield(); };
+    void* demand = pool.submit_indexed(hold, false);
+    while (pool.counts().running != 1) std::this_thread::yield();
+    CHECK(pool.can_land());  // demand running with two readers free
+    void* landing = pool.submit_indexed(hold, true);
+    while (pool.counts().running != 2) std::this_thread::yield();
+    CHECK(!pool.can_land());  // leave the last reader for another demand
+    release = true;
+    pool.wait(demand);
+    pool.wait(landing);
+  }
+  {
     ts::DgReadPool pool(4, 2);
     std::atomic<int> running{0}, most{0};
     std::vector<void*> h;
@@ -1291,7 +1305,11 @@ TEST(dg_failure_report_and_module_loading) {
   CHECK_EQ(offsetof(ss_dg_stats, disk_depth_adapt), offsetof(ss_dg_stats, disk_depth_active) + 4);
   CHECK_EQ(offsetof(ss_dg_stats, disk_depth_changes), offsetof(ss_dg_stats, disk_depth_adapt) + 4);
   CHECK_EQ(offsetof(ss_dg_stats, disk_depth_calibrations), offsetof(ss_dg_stats, disk_depth_changes) + 8);
-  CHECK_EQ(sizeof(ss_dg_stats), offsetof(ss_dg_stats, disk_depth_calibrations) + 8);
+  CHECK_EQ(offsetof(ss_dg_stats, cold_bypass), offsetof(ss_dg_stats, disk_depth_calibrations) + 8);
+  CHECK_EQ(offsetof(ss_dg_stats, ram_promotions), offsetof(ss_dg_stats, cold_bypass) + 8);
+  CHECK_EQ(offsetof(ss_dg_stats, hot_protected_skips), offsetof(ss_dg_stats, ram_promotions) + 8);
+  CHECK_EQ(offsetof(ss_dg_stats, free_host_blocks), offsetof(ss_dg_stats, hot_protected_skips) + 8);
+  CHECK_EQ(sizeof(ss_dg_stats), offsetof(ss_dg_stats, free_host_blocks) + 8);
   ss_dg_stats z{};
   CHECK_EQ(z.cuda_module_loading, 0u);  // 0 = unknown (a non-CUDA context, or a driver that does not say)
 }

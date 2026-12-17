@@ -277,7 +277,7 @@ void DgService::serve_layer_token(uint32_t seq, uint32_t g, uint32_t parts) {
     ids_.assign(r.ids, r.ids + n);
     const DgStats before = core_->stats();
     core_->set_part(k);
-    core_->serve_demand(g, ids_.data(), n, mask);
+    core_->serve_demand(g, ids_.data(), n, mask, [this] { pump_hint(); });
     const auto t_demand = clock_type::now();
     t.demand_us += us_since(t_seen, t_demand);
     core_->serve_use(g, ids_.data(), n, mask);
@@ -345,7 +345,7 @@ void DgService::serve_token(uint32_t seq) {
     const uint64_t mask = uint64_t(r.mask_lo) | uint64_t(r.mask_hi) << 32;
     ids_.assign(r.ids, r.ids + n);
     const DgStats before = core_->stats();
-    core_->serve_demand(g, ids_.data(), n, mask);  // throws on an id outside the layer
+    core_->serve_demand(g, ids_.data(), n, mask, [this] { pump_hint(); });  // throws on an id outside the layer
     const auto t_demand = clock_type::now();
     t.demand_us = us_since(t_seen, t_demand);  // ends at ready, before recency (site.cu)
     core_->serve_use(g, ids_.data(), n, mask);

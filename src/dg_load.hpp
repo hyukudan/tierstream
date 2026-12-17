@@ -260,6 +260,12 @@ class DgReadPool {
     size_t queued = 0, landing_queued = 0;
   };
   Counts counts();
+  bool can_land() {
+    std::lock_guard<std::mutex> lk(mu_);
+    // No backlog, and leave capacity for another demand even at adaptive depth.
+    return queue_.empty() && landing_.empty() && running_ + 1 < limit_ &&
+           (reserve_ ? landing_running_ : running_) < landing_cap_;
+  }
   // dg_disk_queue_adapt: demand reads dispatched at the controller's depth (1 or threads) instead of every thread;
   // measured per busy period (from idle to idle: no read queued or running) with the bytes given at submit. Off
   // (nullptr, the default): every thread. Set while idle (open, reset_open); the controller is read through adapt()

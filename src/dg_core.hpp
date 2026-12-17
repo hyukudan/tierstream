@@ -23,7 +23,29 @@ namespace ts {
 // What the core asks of the device. Streams are the core's own; an event is an opaque handle from event_create.
 class DgTransport {
  public:
-  enum Stream { kDem = 0, kPf = 1, kD2h = 2 };
+  enum Stream { kDem = 0, kPf = 1, kD2h = 2, kDemB = 3 };
+  // One service thread submits each expert (all parts, publication and source event)
+  // to a single lane. The primary stream remains the release point for both lanes.
+  virtual void* demand_fence() { return nullptr; }
+  Stream demand_stream() {
+    if (!demand_fence()) return kDem;
+    alternate_ = !alternate_;
+    if (alternate_) return kDem;
+    secondary_pending_ = true;
+    return kDemB;
+  }
+  void join_demand() {
+    if (!secondary_pending_) return;
+    void* ev = demand_fence();
+    record(ev, kDemB);
+    wait(kDem, ev);
+    secondary_pending_ = false;
+  }
+
+ private:
+  bool alternate_ = false, secondary_pending_ = false;
+
+ public:
   virtual ~DgTransport() = default;
   virtual void h2d(Stream s, int32_t slot, int32_t block) = 0;  // every part, block -> slot
   virtual void d2h(int32_t slot, int32_t block) = 0;            // every part, slot -> block, on kD2h
@@ -453,7 +475,8 @@ class DgCore {
   // order (cover a unit on the device or coming, else fetch it), then ready if any; serve_use = recency and stats over
   // the unique ids. serve = both. An id outside the layer throws SS_E_INVALID before any key is computed (the export
   // kernel already aborted the token for it).
-  void serve_demand(uint32_t g, const uint32_t* ids, uint32_t n, uint64_t mask);
+  void serve_demand(uint32_t g, const uint32_t* ids, uint32_t n, uint64_t mask,
+                    const std::function<void()>& on_reads = {});
   void serve_use(uint32_t g, const uint32_t* ids, uint32_t n, uint64_t mask);
   void serve(uint32_t g, const uint32_t* ids, uint32_t n, uint64_t mask) {
     serve_demand(g, ids, n, mask);

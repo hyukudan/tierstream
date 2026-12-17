@@ -39,7 +39,11 @@ class Immediate final : public DgTransport {
     for (auto& t : table_) t.store(-1);
     for (auto& s : slot_) s.store(-1);
   }
-  void h2d(Stream, int32_t slot, int32_t block) override {
+  bool dual = false;
+  std::string trace;
+  void* demand_fence() override { return dual ? this : nullptr; }
+  void h2d(Stream lane, int32_t slot, int32_t block) override {
+    if (dual) trace += lane == kDem ? 'A' : lane == kDemB ? 'B' : '?';
     if (fail_h2d) ts::fail(SS_E_BACKEND, "injected: an H2D copy failed");
     slot_[size_t(slot)].store(block_[size_t(block)], std::memory_order_relaxed);
   }
@@ -70,13 +74,23 @@ class Immediate final : public DgTransport {
   uint32_t parts() const override { return 1; }
   uint64_t part_bytes(uint32_t) const override { return 8192; }
   void write_entry(Stream, uint32_t key, int32_t v) override { table_[key].store(v, std::memory_order_release); }
-  void signal_ready(uint32_t g, uint32_t seq) override { ts::dg_store_release(&ready_[g], seq); }
-  void signal_ready_part(uint32_t part, uint32_t seq) override { ts::dg_store_release(&lm_ready_[part], seq); }
+  void signal_ready(uint32_t g, uint32_t seq) override {
+    if (dual) trace += 'S';
+    ts::dg_store_release(&ready_[g], seq);
+  }
+  void signal_ready_part(uint32_t part, uint32_t seq) override {
+    if (dual) trace += 'S';
+    ts::dg_store_release(&lm_ready_[part], seq);
+  }
   void set_lm_ready(uint32_t* p) { lm_ready_ = p; }
   void* event_create() override { return new int(0); }
   void event_destroy(void* ev) override { delete static_cast<int*>(ev); }
-  void record(void*, Stream) override {}
-  void wait(Stream, void*) override {}
+  void record(void* ev, Stream lane) override {
+    if (ev == this) trace += lane == kDemB ? 'R' : '?';
+  }
+  void wait(Stream lane, void* ev) override {
+    if (ev == this) trace += lane == kDem ? 'W' : '?';
+  }
   bool done(void*) override { return true; }
   void event_sync(void*) override {}
   void sync(Stream) override {}
@@ -267,6 +281,37 @@ std::vector<uint32_t> routes(std::mt19937& rng, uint32_t n) {
 }
 
 }  // namespace
+
+TEST(dg_service_dual_demand) {
+  for (bool multipart : {false, true}) {
+    Rig r;
+    r.t->dual = true;
+    std::vector<uint32_t> ids;
+    for (uint32_t u = 0; u < Rig::U && ids.size() < 3; ++u)
+      if (r.t->entry(r.core->key(0, u)) < 0) ids.push_back(u);
+    CHECK_EQ(ids.size(), 3u);
+    r.seq = 1;
+    if (multipart) {
+      r.core->set_layer_token(0, {});
+      r.svc->begin_layer(r.seq, 0, 1);
+      r.do_export_part(0, 0, ids, r.seq);
+      CHECK(r.do_wait_part(0));
+      r.do_end_layer();
+    } else {
+      std::vector<uint8_t> run(Rig::G, 0);
+      run[0] = 1;
+      r.svc->begin(r.seq, &run);
+      r.do_export(0, ids, 0, r.seq);
+      CHECK(r.do_wait(0));
+      ts::dg_store_release(&r.done, r.seq);
+    }
+    CHECK_EQ(int(r.svc->wait_terminal(r.seq, std::chrono::milliseconds(5000))), int(DgService::kServed));
+    CHECK(r.do_read(0, ids));
+    CHECK_EQ(r.t->trace, "ABARWS");  // B must be joined even when A carried the last expert
+    r.core->end_token({});
+    r.core->check();
+  }
+}
 
 TEST(dg_service_tokens) {
   Rig r;
