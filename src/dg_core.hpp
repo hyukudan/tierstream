@@ -569,7 +569,7 @@ class DgCore {
   void reset_open();
   // Between tokens: write-back deferral on / off (dg_wb_defer at runtime; off submits the deferred ones first).
   void set_wb_defer(bool on);
-  // The device-resident keys (home Device) in recency order, most recent first (persist: a usage / residency file
+  // The device-resident keys (home Device) by scored frequency, then recency (persist: a usage / residency file
   // written at shutdown seeds the next open's placement).
   std::vector<uint32_t> residency() const;
   std::vector<uint32_t> seed_order() const;
@@ -689,7 +689,7 @@ class DgCore {
     uint8_t pf_kind = 0;        // winpf: 0 = generic / demand, 1 = prior, 2 = l+1
     bool pf_late = false;       // winpf: a demand waited for this prefetch's copies
     uint8_t pf_bucket = 0;      // winpf: the l+1 (votes, rank) bucket
-    uint8_t hits = 0;  // distinct demand epochs, retained even at Home::File
+    uint16_t hits = 0;  // distinct demand epochs, retained even at Home::File
     bool transient = false;
     uint64_t demand_epoch = 0;  // scored: the epoch of its last demand use (0 = never; place / seed / prefetch: 0)
     uint64_t lru_stamp = 0;     // scored: the recency list position (unique; larger = nearer the head)
@@ -733,6 +733,10 @@ class DgCore {
   bool hotpin() const { return c_.hotpin && c_.disk_tier && c_.scored && !c_.no_admit; }
   uint32_t frequency(uint32_t k) const;
   int32_t promote_block(uint32_t prior);
+  int32_t acquire_ram(uint32_t score, bool demotion);
+  bool reserve_demotion(uint32_t k);
+  uint32_t device_floor_ = kNone;
+  uint32_t frequency_interval_ = 128;
   int32_t warm_block();
   int32_t keep_block();  // dg_bank_keep: a bank file miss's block (-1: a staging buffer)
   void write_entry(DgTransport::Stream s, uint32_t k, int32_t v);
@@ -764,7 +768,7 @@ class DgCore {
   void enter();                      // a public entry point: counted, the demand records drained
   void undo_pending(const Pending& p);
   void finish_pending(const Pending& p);
-  bool evict_other_layer(uint32_t g);  // layer tokens: one device unit of a gated layer != g back to a free block
+  bool evict_other_layer(uint32_t g, uint32_t candidate);  // layer tokens: one device unit of a gated layer != g back to a free block
   void apply_wb_defer();
   void issue_prior();  // window_hint's prior prefetches
   void stamp_room(const char* what) const;  // scored: the stamp counter may take one more phase of pushes

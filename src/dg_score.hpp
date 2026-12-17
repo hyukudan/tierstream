@@ -29,8 +29,8 @@ inline bool scored_admission(double candidate, double victim, uint64_t previous,
 }
 
 // Age each key lazily, including nonresidents. Multipart epochs advance once per layer.
-inline uint32_t dg_frequency(uint8_t hits, uint64_t age, uint64_t interval) {
-  return hits >> std::min<uint64_t>(4, age / interval);
+inline uint32_t dg_frequency(uint16_t hits, uint64_t age, uint64_t interval) {
+  return hits >> std::min<uint64_t>(16, age / interval);
 }
 
 constexpr uint32_t kDgScoreWindow = 16;      // unions in the frequency ring

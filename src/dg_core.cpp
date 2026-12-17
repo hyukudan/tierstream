@@ -672,6 +672,10 @@ std::vector<uint32_t> DgCore::residency() const {
   out.reserve(on_device_);
   for (uint32_t k = head_; k != kNone; k = e_[k].next)
     if (e_[k].home == Home::Device) out.push_back(k);
+  if (c_.scored)
+    std::stable_sort(out.begin(), out.end(), [this](uint32_t a, uint32_t b) {
+      return frequency(a) > frequency(b);
+    });
   return out;
 }
 
@@ -679,15 +683,19 @@ std::vector<uint32_t> DgCore::residency() const {
 // entries are quiescent. Never steal a block from an outstanding transfer.
 uint32_t DgCore::frequency(uint32_t k) const {
   const auto& x = e_[k];
-  return dg_frequency(x.hits, epoch_ - x.demand_epoch, 128ull * (lm_g_ == kNone ? 1 : gated()));
+  return dg_frequency(x.hits, epoch_ - x.demand_epoch, frequency_interval_);
 }
 
 // Reserve the final pinned destination before submitting I/O. Prefer redundant
 // backing over a unique warm home. Compare against the least frequent host,
 // breaking ties in LRU order. A failed read returns the block via undo_pending.
 int32_t DgCore::promote_block(uint32_t prior) {
-  // Hotpin discards unbacked victims without D2H. Outstanding writes
-  // already own their blocks, so even spare blocks can take demand reads.
+  return acquire_ram(prior ? prior + 1 : 0, false);
+}
+
+// Reclaim duplicates first. A demotion already won device admission and
+// needs only outrank the weakest unique RAM home, without a second margin.
+int32_t DgCore::acquire_ram(uint32_t score, bool demotion) {
   if (free_blocks_.empty() && backed_) {
     for (uint32_t v = tail_; v != kNone; v = e_[v].prev) {
       auto& x = e_[v];
@@ -701,13 +709,13 @@ int32_t DgCore::promote_block(uint32_t prior) {
   }
   if (free_blocks_.empty()) {
     // Only a unique RAM home needs protection from a one-shot scan.
-    if (!prior || !c_.home_blocks) return -1;
+    if (!score || !c_.home_blocks) return -1;
     uint32_t victim = kNone;
     for (uint32_t v = htail_; v != kNone; v = e_[v].hprev) {
       if (victim == kNone || frequency(v) < frequency(victim)) victim = v;
       if (!frequency(victim)) break;
     }
-    if (victim == kNone || 4 * std::min(15u, prior + 1) <= 5 * frequency(victim)) return -1;
+    if (victim == kNone || 4 * score <= (demotion ? 4u : 5u) * frequency(victim)) return -1;
     auto& x = e_[victim];
     hunlink(victim);
     free_blocks_.push_back(x.block);
@@ -719,6 +727,15 @@ int32_t DgCore::promote_block(uint32_t prior) {
   const int32_t b = free_blocks_.back();
   free_blocks_.pop_back();
   return b;
+}
+
+// Leave the chosen block on top for the existing write-back path.
+bool DgCore::reserve_demotion(uint32_t k) {
+  if (!c_.home_blocks || !frequency(k)) return false;
+  const int32_t b = acquire_ram(frequency(k), true);
+  if (b < 0) return false;
+  free_blocks_.push_back(b);
+  return true;
 }
 
 int32_t DgCore::warm_block() {
@@ -739,6 +756,7 @@ std::vector<uint32_t> DgCore::seed_order() const {
   // Preserve device and host LRU order for ties. Untouched file keys only
   // fill gaps left by duplicate backing when demand history is short.
   std::stable_sort(out.begin(), out.end(), [this](uint32_t a, uint32_t b) {
+    if (c_.scored && frequency(a) != frequency(b)) return frequency(a) > frequency(b);
     return e_[a].demand_epoch > e_[b].demand_epoch;
   });
   out.resize(std::min<size_t>(out.size(), size_t(c_.persistent_slots - c_.spare_target) + c_.home_blocks));
@@ -785,7 +803,7 @@ void DgCore::set_layer_token(uint32_t g, const std::vector<uint32_t>& kept) {
 // drops to its file (no copy: the file holds its bytes). dg_clean_evict: with no free block after early admission
 // the victim drops to its file at once (no pinned key displaced; counted in clean_drops, as the boundary's).
 // Placement only: no row reads a unit that moved.
-bool DgCore::evict_other_layer(uint32_t g) {
+bool DgCore::evict_other_layer(uint32_t g, uint32_t candidate) {
   drain_pending();  // (the caller drained already) no file read in flight while homes and blocks move
   uint32_t v = kNone;
   for (uint32_t k = tail_; k != kNone; k = e_[k].prev) {
@@ -795,7 +813,7 @@ bool DgCore::evict_other_layer(uint32_t g) {
     if (v == kNone || frequency(k) < frequency(v)) v = k;
     if (!hotpin() || !frequency(v)) break;
   }
-  if (v == kNone) return false;
+  if (v == kNone || (hotpin() && 4 * candidate <= 5 * frequency(v))) return false;
   Entry& x = e_[v];
   if (!hotpin() && !x.backed && !c_.file_backed && free_blocks_.empty()) {
     // The token's demand copies so far land (kDem synced): their source blocks are free now, as the boundary's
@@ -817,7 +835,7 @@ bool DgCore::evict_other_layer(uint32_t g) {
   }
   // dg_clean_evict (the boundary's accept): with still no free block the victim goes to its file, no pinned unit
   // displaced for a block; else three-tier: RAM -> drop frees a block (no copy)
-  const bool clean = !x.backed && (clean_now() || hotpin());
+  const bool clean = !x.backed && (hotpin() ? !reserve_demotion(v) : clean_now());
   if (!x.backed && !clean && free_blocks_.empty()) drop_host_lru();
   if (!x.backed && free_blocks_.empty() && !c_.disk_tier) return false;
   const int32_t slot = x.slot;
@@ -1218,6 +1236,8 @@ void DgCore::begin_token(uint32_t seq, const std::vector<uint8_t>* run) {
     require(epoch_ < (uint64_t(1) << 63), SS_E_BACKEND,
             "device-gated: the scored eviction's epoch counter is exhausted");
     ++epoch_;
+    device_floor_ = kNone;
+    frequency_interval_ = 128u * (lm_g_ == kNone ? 1u : gated());
   }
   seq_ = seq;
   pf_token_ = 0;
@@ -1348,7 +1368,17 @@ bool DgCore::fetch_impl(uint32_t g, uint32_t unit, bool prefetch, bool budgeted)
   const uint32_t prior = filter ? frequency(k) : 0;
   // Bank routing protects persistent VRAM independently of RAM admission.
   // Even the first touch can leave a RAM home when the bank releases it.
-  const bool bypass = filter && disk && (!prior || (c_.home_blocks && prior == 1));
+  bool bypass = filter && disk && (!prior || (c_.home_blocks && prior == 1));
+  if (filter && !prefetch && pressure && !bypass) {
+    // Within an epoch incumbent scores can only rise. Cache a lower
+    // bound once and resolve ties and competing arrivals at the boundary.
+    if (device_floor_ == kNone) {
+      for (uint32_t v = tail_; v != kNone && device_floor_; v = e_[v].prev)
+        if (e_[v].home == Home::Device && !e_[v].wb_pending)
+          device_floor_ = std::min(device_floor_, frequency(v));
+    }
+    bypass = device_floor_ == kNone || 4 * (prior + 1) <= 5 * device_floor_;
+  }
   const bool transient = c_.no_admit || (!filter && guard && pressure &&
       (!x.demand_epoch || epoch_ - x.demand_epoch >= 128));
   if (bypass) {
@@ -1388,7 +1418,7 @@ bool DgCore::fetch_impl(uint32_t g, uint32_t unit, bool prefetch, bool budgeted)
         collect();
         ++st_.stalled;
       }
-      if (free_slots_.empty() && lm_g_ != kNone) evict_other_layer(g);
+      if (free_slots_.empty() && lm_g_ != kNone && !bypass) evict_other_layer(g, prior + 1);
       if (free_slots_.empty()) fail(SS_E_BACKEND, "device-gated: no free slot, no bank slot, no write-back to wait for");
       slot = free_slots_.back();
       free_slots_.pop_back();
@@ -1474,7 +1504,7 @@ bool DgCore::fetch_impl(uint32_t g, uint32_t unit, bool prefetch, bool budgeted)
     if (st_.tokens + 1 - x.keep_drop <= 8) ++st_.bank_keep_rereads;
     x.keep_drop = 0;
   }
-  if (bypass && !prior && x.block < 0) ++st_.cold_bypass;
+  if (disk && bypass && !prior && x.block < 0) ++st_.cold_bypass;
   x.transient = bypass && !bank;  // multipart overflow into a spare
   x.slot = slot;
   x.via_prefetch = prefetch;
@@ -1541,7 +1571,7 @@ void DgCore::use(uint32_t g, uint32_t unit, bool was_miss) {
       ++st_.miss_layers;
     }
   }
-  if (hotpin() && x.demand_epoch != epoch_) x.hits = uint8_t(std::min(15u, frequency(k) + 1));
+  if (c_.scored && x.demand_epoch != epoch_) x.hits = uint16_t(std::min(65535u, frequency(k) + 1));
   x.demand_epoch = c_.scored ? epoch_ : st_.tokens + 1;  // a demand use (never a prefetch, a resurrection, a seed)
   if (x.via_prefetch && !x.used) {
     x.used = true;
@@ -1977,7 +2007,10 @@ void DgCore::end_token(const std::vector<uint32_t>& keep, uint32_t rows) {
   };
   auto accept = [&](uint32_t k) {
     Entry& x = e_[k];
-    const bool clean = !x.backed && (clean_now() || filter);  // dg_clean_evict: no free block, no pinned unit dropped for one
+    // Only displaced, previously demanded incumbents merit a D2H swap.
+    // Zero-frequency seed entries and UMA still use clean eviction.
+    const bool clean = !x.backed && (filter ? base + got >= c_.spare_target || !reserve_demotion(k)
+                                            : clean_now());
     if (x.backed || clean || (free_blocks_.empty() && !drop_host_lru() && c_.disk_tier)) {
       // a clean copy (its block is its home again) or, three-tier with no block to free, its file: no copy
       if (x.backed) ++st_.inclusive_drops;
@@ -2237,7 +2270,7 @@ void DgCore::select_scored(size_t need, const std::function<bool(uint32_t)>& eli
       if (!eligible(base_[g] + u)) continue;
       if (count) ++st_.score_candidates;
       const uint32_t k = base_[g] + u;
-      const ScoreCand cd = hotpin() && lm_g_ != kNone
+      const ScoreCand cd = hotpin()
           ? ScoreCand{frequency(k), e_[k].demand_epoch, e_[k].lru_stamp, k}
           : score_candidate(g, u, D, !admission && select_heap_.size() == need ? &select_heap_.front() : nullptr);
       if (select_heap_.size() < need) {

@@ -6932,6 +6932,82 @@ TEST(dg_landing_off_is_today) {
 
 // Predicted file-homed units land (no slot taken); a demand of a landed one copies it from its landing block (no file
 // read); one never demanded goes back to its file at the boundary (TTL 1), its block free.
+TEST(dg_hotpin_rtx_coding_pass2) {
+  constexpr uint32_t hot = 4425, ram = 4400, width = 150;
+  std::vector<uint32_t> layers(61, width);
+  layers[29] = hot % width;
+  layers[59] = ram % width;
+  const auto disk = disk_flags(hot + ram + width, hot, hot + ram);
+  ResRig r(layers, hot, 64, 0, true, &disk, ram, 3, 512, [](DgConfig& c) {
+    c.hotpin = c.scored_auto = c.clean_evict = c.file_backed = true;
+    c.boundary_score = true;
+  });
+  r.t->set_eager(true);
+  const auto table = r.core->table();
+  // Train every incumbent, then replay identical routing with ~16k
+  // pinned misses per pass. The last layer also sees a small disk tail.
+  auto step = [&](uint32_t t, bool train) {
+    r.core->begin_token(++r.seq);
+    for (uint32_t g = 0; g < layers.size(); ++g) {
+      std::vector<uint32_t> ids;
+      const uint32_t n = layers[g];
+      if (g < 30) {
+        for (uint32_t j = 0; j < 8; ++j) ids.push_back((8 * t + j) % n);
+      } else if (!train && g < 60) {
+        ids.push_back(t % n);
+      } else if (!train && t < 8) {
+        ids.push_back(t);
+      }
+      if (ids.empty()) continue;
+      serve_layer(r, g, ids);
+      if (g >= 30) {
+        const auto key = r.core->key(g, ids.front());
+        CHECK(r.core->home(key) == DgCore::Home::Bank);
+        CHECK(r.t->entry(key) >= int32_t(r.c.persistent_slots));
+      }
+    }
+    r.core->end_token({});
+  };
+  for (uint32_t t = 0; t < 76; ++t) step(t, true);
+  for (int pass = 0; pass < 2; ++pass) {
+    const auto reads = r.core->stats().disk_reads;
+    for (uint32_t t = 0; t < 505; ++t) step(t, false);
+    r.verify();
+    CHECK(r.v.what.empty());
+    CHECK(r.core->table() == table);
+    CHECK_EQ(r.core->stats().disk_reads - reads, 8u);
+    CHECK_EQ(r.core->stats().clean_drops, 0u);
+    CHECK_EQ(r.core->stats().wb_issued_bytes, 0u);
+    CHECK_EQ(r.core->host_order().size(), ram);
+  }
+}
+
+TEST(dg_hotpin_host_swap_and_restart_order) {
+  const auto disk = disk_flags(8, 2, 4);
+  ResRig r({8}, 2, 2, 0, true, &disk, 2, 3, 0, [](DgConfig& c) {
+    c.hotpin = c.scored_auto = c.clean_evict = c.file_backed = true;
+  });
+  r.t->set_eager(true);
+  auto step = [&](uint32_t id) {
+    r.core->begin_token(++r.seq);
+    serve_layer(r, 0, {0, id});
+    r.core->end_token({});
+    r.verify();
+    CHECK(r.v.what.empty());
+  };
+  for (int i = 0; i < 4; ++i) step(1);
+  for (int i = 0; i < 5; ++i) step(2);
+  CHECK(r.core->home(2) == DgCore::Home::Host);
+  CHECK_EQ(r.core->stats().wb_issued_bytes, 0u);
+  CHECK(r.core->seed_order() == std::vector<uint32_t>({0, 2, 1, 3}));
+  step(2);
+  step(2);
+  CHECK(r.core->home(1) == DgCore::Home::Host);
+  CHECK(r.core->home(2) == DgCore::Home::Device);
+  CHECK_EQ(r.core->stats().clean_drops, 0u);
+  CHECK(r.core->stats().wb_issued_bytes > 0);
+}
+
 TEST(dg_hotpin_multipart_hysteresis) {
   const auto disk = disk_flags(8, 2, 2);
   ResRig r({8}, 2, 2, 0, true, &disk, 0, 3, 0, [](DgConfig& c) {
@@ -7023,7 +7099,11 @@ TEST(dg_hotpin_refills_pinned_capacity) {
       CHECK_EQ(r.core->stats().wb_issued_bytes, 0u);
       CHECK(r.core->slot_of(0) >= 0);
     };
-    for (uint32_t k = 8; k < 24; ++k) step(k);
+    for (uint32_t k = 8; k < 24; ++k) {
+      step(k);
+      // Once all untouched seeds have left, a tie stays in RAM.
+      if (r.core->slot_of(k) < 0) step(k);
+    }
     CHECK(r.core->stats().inclusive_kept > 0);
     CHECK(r.core->stats().inclusive_drops > 0);
     CHECK(r.core->stats().clean_drops > 0);
