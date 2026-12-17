@@ -335,7 +335,7 @@ static inline ss_status ts_stats_snapshot(const ss_ctx* c, ss_layer_stats* total
 static inline ss_status ts_dg_get_device_view(const ss_ctx* c, ss_dg_device_view* out) { return ss_dg_get_device_view(c, out); }
 static inline ss_status ts_stats_dg(const ss_ctx* c, ss_dg_stats* out) { return ss_stats_dg(c, out); }
 static inline void ts_dg_winpf_defaults(ss_dg_winpf_params* p) { ss_dg_winpf_defaults(p); }
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(__HIPCC__)
 static __device__ __forceinline__ int32_t ts_dg_slot(const ss_dg_device_view* v, uint32_t g, int32_t id) { return ss_dg_slot(v, g, id); }
 static __device__ __forceinline__ int32_t ts_dg_slot_if_ready(const ss_dg_device_view* v, uint32_t g, int32_t id) { return ss_dg_slot_if_ready(v, g, id); }
 #endif

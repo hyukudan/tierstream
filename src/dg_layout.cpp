@@ -183,7 +183,11 @@ DgLayout dg_layout(const Desc& d, const Plan& p, const ss_options& o) {
   auto refuse = [](ss_status st, const std::string& why) { fail(st, "device-gated: " + why); };
   if (o.forward_mode != SS_FORWARD_DEVICE_GATED) refuse(SS_E_INVALID, "forward_mode is not SS_FORWARD_DEVICE_GATED");
   const ss_budget& b = p.budget;
-  if (b.tier_mode != SS_TIER_MODE_EXCLUSIVE) refuse(SS_E_INVALID, "needs tier_mode EXCLUSIVE");
+  const bool uma = o.backend == SS_BACKEND_HIP;
+  if (uma) {
+    if (b.tier_mode != SS_TIER_MODE_INCLUSIVE || b.host_pinned_bytes || !o.dg_disk_tier)
+      refuse(SS_E_INVALID, "HIP needs INCLUSIVE, host_pinned_bytes = 0 and dg_disk_tier = 1");
+  } else if (b.tier_mode != SS_TIER_MODE_EXCLUSIVE) refuse(SS_E_INVALID, "needs tier_mode EXCLUSIVE");
   if (b.pinned_backing) refuse(SS_E_INVALID, "pinned_backing is refused (each unit has one home)");
   if (o.policy != SS_POLICY_LRU && o.policy != SS_POLICY_SCORED && o.policy != SS_POLICY_SCORED_AUTO)
     refuse(SS_E_INVALID, "policy must be LRU or SCORED or SCORED_AUTO");
@@ -321,7 +325,7 @@ DgLayout dg_layout(const Desc& d, const Plan& p, const ss_options& o) {
     if (sc.block_bytes == x.host_stride) x.Q = sc.blocks;
   // Q may be below D (the engine caches run 96 spare slots on 48 spare blocks): a boundary then writes back at most
   // the free blocks and keeps the other victims resident (evict_short), so fewer slots are free, never a wrong one.
-  if (x.Q < 1)
+  if (!uma && x.Q < 1)
     refuse(SS_E_CAPACITY, "the plan granted no spare blocks (host_spare_units asked " +
                               std::to_string(b.host_spare_units) + "): a write-back needs a free block (raise "
                               "host_spare_units or the host budget)");
@@ -398,16 +402,19 @@ DgLayout dg_layout(const Desc& d, const Plan& p, const ss_options& o) {
   for (const Source& src : d.sources) max_align = std::max(max_align, src.align);
   for (int L : x.gated)
     for (const Part& part : d.layers[size_t(L)].parts) part_max = std::max(part_max, part.bytes);
-  const DgHostBytes hb = dg_host_bytes(G, x.unit_bytes, part_max, max_align, o.staging_bytes, x.disk_queue, x.S, x.L);
+  const DgHostBytes hb = dg_host_bytes(G, x.unit_bytes, part_max, max_align, o.staging_bytes, x.disk_queue, uma ? 0 : x.S, x.L);
   x.bounce_bytes = hb.bounce;
   x.bounce_readers = hb.bounce_readers;
   const uint64_t bounce_total = hb.bounce_total();
-  x.load_serial = env_flag("DG_LOAD_SERIAL", false);
+  x.load_serial = uma || env_flag("DG_LOAD_SERIAL", false);
   x.pf_legacy = env_flag("DG_PF_LEGACY", true);  // the previous admission until measured
   x.staging_bytes = hb.staging;
   x.mapped_bytes = hb.mapped;
   const uint64_t host_extra = hb.total();
-  if (add_ck(p.pinned, host_extra, "the host total") > b.host_pinned_bytes)
+  if (uma) {
+    if (add_ck(add_ck(other, x.need, "the UMA arena"), host_extra, "the UMA total") > limit)
+      refuse(SS_E_CAPACITY, "the arena and reader buffers exceed the shared UMA budget");
+  } else if (add_ck(p.pinned, host_extra, "the host total") > b.host_pinned_bytes)
     refuse(SS_E_CAPACITY, "the plan's pinned bytes (" + std::to_string(p.pinned) + ") plus the mapped control area (" +
                               std::to_string(x.mapped_bytes) + "), the bounce buffers (" +
                               std::to_string(bounce_total) + ") and the staging buffer (" +

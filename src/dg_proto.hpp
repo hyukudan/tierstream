@@ -29,7 +29,7 @@ static_assert(sizeof(DgRecord) == 288 && sizeof(DgPredRecord) == 272, "the devic
 // slot lookup met an entry < 0 without abort (design rev 3.4 §11.1, §11.3).
 enum DgErrCode : uint32_t { kDgOk = 0, kDgTimeout = 1, kDgBadId = 2, kDgHostAbort = 3, kDgDesync = 4, kDgAbsent = 5 };
 
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(__HIPCC__)
 #define TS_DG_HD __host__ __device__
 #else
 #define TS_DG_HD

@@ -16,10 +16,19 @@
 #if defined(SS_WITH_HIP)
 #include <hip/hip_runtime.h>
 
+#include <cstdlib>
 #include <cstring>
 #include <string>
 
 namespace ts {
+
+// Only payloads may opt out of coherence. Protocol words always stay coherent.
+unsigned hip_slot_mem() {
+  const char* mode = std::getenv("STRIX_TS_HIP_SLOT_MEM");
+  return hipHostMallocMapped | (mode && std::strcmp(mode, "noncoherent") == 0
+                                   ? hipHostMallocNonCoherent : hipHostMallocCoherent);
+}
+
 namespace {
 
 void ck(hipError_t e, const char* what) {
@@ -37,13 +46,17 @@ class HipBackend final : public Backend {
 
   void* alloc_device(size_t bytes) override {
     void* p = nullptr;
-    ck(hipHostMalloc(&p, bytes ? bytes : 1, hipHostMallocMapped | hipHostMallocCoherent), "hipHostMalloc");
+    ck(hipHostMalloc(&p, bytes ? bytes : 1, hip_slot_mem()), "hipHostMalloc");
     return p;
   }
   void free_device(void* p) override {
     if (p) (void)hipHostFree(p);
   }
-  void* alloc_pinned(size_t bytes) override { return alloc_device(bytes); }
+  void* alloc_pinned(size_t bytes) override {
+    void* p = nullptr;
+    ck(hipHostMalloc(&p, bytes ? bytes : 1, hipHostMallocMapped | hipHostMallocCoherent), "hipHostMalloc");
+    return p;
+  }
   void free_pinned(void* p) override { free_device(p); }
 
   void* event_create() override {

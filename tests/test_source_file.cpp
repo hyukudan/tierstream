@@ -653,6 +653,17 @@ TEST(source_dg_read_unit_parts_in_parallel) {
         CHECK_EQ(sa.read_calls, uint64_t(mixed ? 1 + (pb[0] + bounce_bytes - 1) / bounce_bytes : 1));  // one preadv
         CHECK_EQ(sa.bounce_bytes, mixed ? pb[0] : uint64_t(0));
         CHECK_EQ(sa.bounce_bytes, sb.bounce_bytes);
+
+        // UMA slots live in separate part arrays. Reverse the destinations to catch any contiguous writes.
+        char* parts[] = {b + pb[2] + pb[1], b + pb[2], b};
+        std::memset(b, 0, size_t(unit));
+        ts::dg_read_unit(d, files, 0, u, nullptr, bounce, bounce_bytes, true, &db, nullptr, true, 0, parts);
+        CHECK_EQ(db, da);
+        size_t pos = 0;
+        for (int p = 0; p < 3; ++p) {
+          CHECK(std::memcmp(parts[p], expected.data() + pos, size_t(pb[p])) == 0);
+          pos += size_t(pb[p]);
+        }
       }
       const auto c = counters(*files[0]->session());
       CHECK(c.bytes[0] > 0 && c.bytes[1] > 0);

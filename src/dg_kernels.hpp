@@ -1,4 +1,4 @@
-// Device-gated decode mode: the kernels the launchers put on the engine's stream (dg_kernels.cu, CUDA only).
+// Device-gated decode mode: the kernels the launchers put on the engine's stream (dg_kernels.cu, CUDA or HIP).
 #pragma once
 
 #include <cstdint>
@@ -6,7 +6,11 @@
 #include "dg_proto.hpp"
 
 namespace ts {
+#ifdef TS_DG_HIP
+namespace hip_dgk {
+#else
 namespace dgk {
+#endif
 
 // Every pointer the kernels read: fixed at open, so captured graphs replay for the context's life.
 struct Dev {

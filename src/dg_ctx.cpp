@@ -13,9 +13,13 @@
 
 #include "errors.hpp"
 
-#if defined(SS_WITH_CUDA)
+#if defined(SS_WITH_CUDA) || defined(TS_DG_HIP)
+#ifdef TS_DG_HIP
+#include <hip/hip_runtime.h>
+#else
 #include <cuda.h>
 #include <cuda_runtime.h>
+#endif
 
 #include <thread>
 
@@ -31,17 +35,39 @@
 
 namespace ts {
 
-#if !defined(SS_WITH_CUDA)
+#ifdef TS_DG_HIP
+unsigned hip_slot_mem();
+namespace dgk = hip_dgk;
+#elif defined(SS_WITH_HIP)
+std::unique_ptr<DgCtx> open_hip_dg_ctx(const Desc&, const Plan&, const ss_options&);
+#endif
 
-std::unique_ptr<DgCtx> open_dg_ctx(const Desc& d, const Plan& p, const ss_options& o) {
-  (void)dg_layout(d, p, o);  // every scope refusal first
-  fail(SS_E_UNSUPPORTED, "device-gated: needs the CUDA backend (configure with -DSS_CUDA=ON)");
-}
-
-#else
-
+#if defined(SS_WITH_CUDA) || defined(TS_DG_HIP)
 namespace {
 
+#ifdef TS_DG_HIP
+void ck(hipError_t e, const char* what) {
+  if (e != hipSuccess)
+    fail(e == hipErrorOutOfMemory ? SS_E_NOMEM : SS_E_BACKEND,
+         std::string("device-gated: ") + what + ": " + hipGetErrorString(e));
+}
+void ck_launch(int e, const char* what) { ck(hipError_t(e), what); }
+
+// The host writes mapped payloads and the slot table directly. Strix uses a single address space.
+void mapped_alloc(void** p, size_t bytes, unsigned flags, const char* what) {
+  ck(hipHostMalloc(p, bytes, flags), what);
+  void* device = nullptr;
+  const auto status = hipHostGetDevicePointer(&device, *p, 0);
+  if (status != hipSuccess || device != *p) {
+    (void)hipHostFree(*p);
+    *p = nullptr;
+    ck(status, what);
+    fail(SS_E_UNSUPPORTED, "device-gated HIP requires identical host and device addresses");
+  }
+}
+constexpr unsigned coherent = hipHostMallocMapped | hipHostMallocCoherent;
+
+#else
 void ck(cudaError_t e, const char* what) {
   if (e != cudaSuccess)
     fail(e == cudaErrorMemoryAllocation ? SS_E_NOMEM : SS_E_BACKEND,
@@ -56,15 +82,55 @@ void ck_drv(CUresult r, const char* what) {
 }
 void ck_launch(int e, const char* what) { ck(cudaError_t(e), what); }
 
+#endif
 char* at(void* p, uint64_t off) { return static_cast<char*>(p) + off; }
-uint64_t round_up(uint64_t v, uint64_t a) { return (v + a - 1) / a * a; }
 
 // Copies, publications, events: every operation on the core's own streams.
-class CudaTransport final : public DgTransport {
+class DeviceTransport final : public DgTransport {
  public:
-  CudaTransport(const DgLayout& x, const std::vector<char*>& arena, int32_t* slot_of_dev, uint32_t* ready_dev,
+  DeviceTransport(const DgLayout& x, const std::vector<char*>& arena, int32_t* slot_of_dev, uint32_t* ready_dev,
                 const std::vector<char*>& blocks, char* staging, bool flush_ready)
       : x_(x), arena_(arena), slot_of_(slot_of_dev), ready_(ready_dev), blocks_(blocks), staging_(staging), flush_ready_(flush_ready) {
+#ifdef TS_DG_HIP
+  }
+  void set_flush_ready(bool on) override { flush_ready_ = on; }
+  // No DMA streams. File completion precedes publication on the service thread.
+  void write_entry(Stream, uint32_t key, int32_t v) override {
+    dg_store_release(reinterpret_cast<uint32_t*>(slot_of_ + key), uint32_t(v));
+  }
+  void signal_ready(uint32_t g, uint32_t seq) override { dg_store_release(ready_ + g, seq); }
+  void signal_ready_part(uint32_t part, uint32_t seq) override { dg_store_release(lm_ready_ + part, seq); }
+  void set_lm_ready(uint32_t* p) { lm_ready_ = p; }
+  uint32_t parts() const override { return uint32_t(x_.part_bytes.size()); }
+  uint64_t part_bytes(uint32_t p) const override { return x_.part_bytes[p]; }
+  char* payload(int32_t slot, uint32_t p) const { return at(arena_[p], uint64_t(slot) * part_bytes(p)); }
+  std::function<void(uint32_t, uint32_t, int32_t)> slot_reader;
+  void* read_slot_begin(uint32_t key, int32_t, int32_t slot) override {
+    if (pool)
+      return pool->submit_indexed([this, key, slot](uint32_t w) { slot_reader(w + 1, key, slot); }, false, unit_bytes);
+    slot_reader(0, key, slot);
+    return nullptr;
+  }
+  void h2d(Stream, int32_t slot, int32_t block) override {
+    // Disk stages are logical queue indices only. Reset scratch and explicit landings are real host buffers.
+    if (block >= 0 && uint32_t(block) < x_.S) return;
+    for (uint32_t p = 0; p < parts(); ++p)
+      std::memcpy(payload(slot, p), host_block(block) + x_.part_offset[p], size_t(part_bytes(p)));
+  }
+  void d2h_part(Stream, int32_t slot, int32_t block, uint32_t p) override {
+    std::memcpy(host_block(block) + x_.part_offset[p], payload(slot, p), size_t(part_bytes(p)));
+  }
+  void d2h(int32_t slot, int32_t block) override {
+    for (uint32_t p = 0; p < parts(); ++p) d2h_part(kDem, slot, block, p);
+  }
+  void d2d(int32_t src, int32_t dst) override {
+    for (uint32_t p = 0; p < parts(); ++p)
+      std::memmove(payload(dst, p), payload(src, p), size_t(part_bytes(p)));
+  }
+  void h2h(int32_t src, int32_t dst) override {
+    std::memmove(host_block(dst), host_block(src), size_t(x_.unit_bytes));
+  }
+#else
     try {
       int lo = 0, hi = 0;
       ck(cudaDeviceGetStreamPriorityRange(&lo, &hi), "cudaDeviceGetStreamPriorityRange");
@@ -80,7 +146,7 @@ class CudaTransport final : public DgTransport {
       throw;
     }
   }
-  ~CudaTransport() override {
+  ~DeviceTransport() override {
     if (table_pin_) cudaFreeHost(table_pin_);
     for (cudaEvent_t e : dma_a_)
       if (e) cudaEventDestroy(e);
@@ -228,6 +294,7 @@ class CudaTransport final : public DgTransport {
     const CUresult r = cuStreamQuery(reinterpret_cast<CUstream>(s_[s]));
     if (r != CUDA_ERROR_NOT_READY) ck_drv(r, "cuStreamQuery (prefetch flush)");
   }
+#endif
   // three-tier: the context's synchronous file read of a key into a host block (staging buffers follow the blocks);
   // with a pool (dg_disk_queue > 1) the core's overlapped reads run on its threads
   std::function<void(uint32_t, char*)> reader;
@@ -293,6 +360,34 @@ class CudaTransport final : public DgTransport {
   void read_landing_abort(void* handle) noexcept override {
     if (pool) pool->abort(handle);
   }
+#ifdef TS_DG_HIP
+  // All transfers are complete when recorded. A non-null token represents that completed event.
+  void* event_create() override { return this; }
+  void event_destroy(void*) override {}
+  void record(void*, Stream) override {}
+  void wait(Stream, void*) override {}
+  bool done(void*) override { return true; }
+  void event_sync(void*) override {}
+  void sync(Stream) override {}
+  void drain_all() noexcept {}
+  void gate(Stream, void* ev) { ck(hipEventSynchronize(static_cast<hipEvent_t>(ev)), "hipEventSynchronize"); }
+  void enable_diag(uint32_t) {}
+  void diag_collect() {}
+  double dma_ms(uint32_t) const { return -1; }
+  double dma_first_ms(uint32_t) const { return -1; }
+  double wb_left_ms(uint32_t) const { return -1; }
+  void upload_table(const int32_t* t, uint32_t n) override {
+    for (uint32_t k = 0; k < n; ++k) write_entry(kDem, k, t[k]);
+  }
+  void upload_table_ranges(const int32_t* t, const uint32_t* ranges, uint32_t n) override {
+    for (uint32_t i = 0; i < n; ++i)
+      for (uint32_t j = 0; j < ranges[2*i+1]; ++j) {
+        const uint32_t k = ranges[2*i] + j;
+        write_entry(kDem, k, t[k]);
+      }
+  }
+
+#else
   void* event_create() override {
     cudaEvent_t e = nullptr;
     ck(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "cudaEventCreate");
@@ -349,6 +444,7 @@ class CudaTransport final : public DgTransport {
       if (s) cudaStreamSynchronize(s);
   }
 
+#endif
  private:
   char* host_block(int32_t b) const { return b == -1 ? staging_ : blocks_[size_t(b)]; }
   const DgLayout& x_;
@@ -358,11 +454,14 @@ class CudaTransport final : public DgTransport {
   uint32_t* lm_ready_ = nullptr;  // layer tokens' part ready words (device address of the mapped words)
   const std::vector<char*>& blocks_;
   char* staging_;
+#ifndef TS_DG_HIP
   cudaStream_t s_[3] = {nullptr, nullptr, nullptr};
   int32_t* table_pin_ = nullptr;  // keys entries
+#endif
   bool flush_ready_ = false;
 };
 
+#ifndef TS_DG_HIP
 // Startup resources cannot outlive their pending DMA, including exceptional exits.
 struct LoadRing {
   cudaStream_t stream = nullptr;
@@ -391,9 +490,10 @@ struct LoadRing {
   }
 };
 
-class CudaDgCtx final : public DgCtx {
+#endif
+class DeviceDgCtx final : public DgCtx {
  public:
-  CudaDgCtx(const Desc& d, const Plan& p, const ss_options& o)
+  DeviceDgCtx(const Desc& d, const Plan& p, const ss_options& o)
       : d_(d), o_(o), x_(dg_layout(d, p, o)), charges_(o.budget) {
     weight_dirs_ = o.weight_dirs ? o.weight_dirs : "";
     o_.weight_dirs = weight_dirs_.c_str();
@@ -417,7 +517,7 @@ class CudaDgCtx final : public DgCtx {
       throw;
     }
   }
-  ~CudaDgCtx() override { close(); }
+  ~DeviceDgCtx() override { close(); }
 
   const DgLayout& layout() const override { return x_; }
   bool poisoned() const override { return poisoned_; }
@@ -799,9 +899,14 @@ class CudaDgCtx final : public DgCtx {
     if (core_->slot_of(k) >= 0 &&
         (core_->home(k) == DgCore::Home::Device || core_->home(k) == DgCore::Home::Evicting)) {
       for (size_t p = 0; p < x_.part_bytes.size(); ++p)
+#ifdef TS_DG_HIP
+        std::memcpy(got.data() + x_.part_offset[p], transport_->payload(core_->slot_of(k), uint32_t(p)),
+                    size_t(x_.part_bytes[p]));
+#else
         ck(cudaMemcpy(got.data() + x_.part_offset[p], at(arena_[p], uint64_t(core_->slot_of(k)) * x_.part_bytes[p]),
                       size_t(x_.part_bytes[p]), cudaMemcpyDeviceToHost),
            "cudaMemcpy (check)");
+#endif
     } else {
       std::memcpy(got.data(), blocks_[size_t(core_->block_of(k))], got.size());
     }
@@ -1112,9 +1217,10 @@ class CudaDgCtx final : public DgCtx {
     if (info) {
       *info = ss_snapshot_info{};
       info->struct_size = uint32_t(sizeof *info);
-      info->flags = SS_SNAPSHOT_EXCLUSIVE;
       info->sequence = snap_.seq;
       info->forwards = snap_.s.tokens;
+      if (o_.backend == SS_BACKEND_HIP) return true;
+      info->flags = SS_SNAPSHOT_EXCLUSIVE;
       info->exclusive_writebacks = dg_exclusive_writebacks(snap_.life);
       info->exclusive_writeback_bytes = snap_.life.wb_issued_bytes;
       info->exclusive_promoted = snap_.life.fetched - snap_.life.bank_serves + snap_.life.prefetched;
@@ -1376,7 +1482,7 @@ class CudaDgCtx final : public DgCtx {
     };
     Json j = Json::object();
     j["schema"] = Json::string("strix-stream/stats-v1");
-    j["backend"] = Json::string("cuda");
+    j["backend"] = Json::string(o_.backend == SS_BACKEND_HIP ? "hip" : "cuda");
     j["forwards"] = Json::number(s.tokens);
     Json direct = Json::array();
     for (const auto& f : files_) direct.push(Json::boolean(f->physical_direct()));
@@ -1399,7 +1505,7 @@ class CudaDgCtx final : public DgCtx {
     x["free_blocks"] = Json::number(uint64_t(free_blocks));
     x["min_free_blocks"] = Json::number(uint64_t(min_free));
     x["blocks"] = Json::number(uint64_t(x_.blocks));
-    j["exclusive"] = x;
+    if (o_.backend == SS_BACKEND_CUDA) j["exclusive"] = x;
     Json g = Json::object();
     const std::pair<const char*, uint64_t> fields[] = {
         {"tokens", s.tokens},           {"lookups", s.lookups},           {"misses", s.misses},
@@ -1605,9 +1711,9 @@ class CudaDgCtx final : public DgCtx {
   // (dg_read_unit). reader: whose bounce buffer, 0 = the context's own thread (the service during a token, the engine
   // thread between tokens and at open: never both), 1 + i = disk reader i. No reader waits for another.
   void read_unit(int layer, int unit, void* dst, bool hash, uint64_t* digest, DgLoadStats* stats = nullptr,
-                 uint32_t reader = 0) {
+                 uint32_t reader = 0, char* const* parts = nullptr) {
     DgBounce& b = *bounces_[reader];
-    dg_read_unit(d_, files_, layer, unit, dst, b.p, b.bytes, hash, digest, stats, true, x_.unit_subread);
+    dg_read_unit(d_, files_, layer, unit, dst, b.p, b.bytes, hash, digest, stats, true, x_.unit_subread, parts);
   }
 
   // A chunked landing read's next chunk (dg_read_unit_chunk) on reader `reader`'s bounce buffer: the unit's bytes still
@@ -1622,15 +1728,25 @@ class CudaDgCtx final : public DgCtx {
     return left;
   }
 
-  void read_checked(int layer, int unit, void* dst, DgLoadStats* stats = nullptr, uint32_t reader = 0) {
+  void read_checked(int layer, int unit, void* dst, DgLoadStats* stats = nullptr, uint32_t reader = 0, char* const* parts = nullptr) {
     const Layer& l = d_.layers[size_t(layer)];
     const bool want = o_.verify_hash && !l.hash.empty();
     uint64_t digest = 0;
-    read_unit(layer, unit, dst, want, &digest, stats, reader);
+    read_unit(layer, unit, dst, want, &digest, stats, reader, parts);
     if (want && digest != l.hash[size_t(unit)])
       fail(SS_E_HASH, "unit (" + std::to_string(layer) + ", " + std::to_string(unit) +
                           ") bytes differ from the descriptor hash");
   }
+
+#ifdef TS_DG_HIP
+  void read_slot(uint32_t reader, uint32_t key, int32_t slot, DgLoadStats* stats = nullptr) {
+    const auto it = std::upper_bound(x_.unit_base.begin(), x_.unit_base.end(), key);
+    const size_t g = size_t(it - x_.unit_base.begin()) - 1;
+    char* parts[SS_DG_MAX_PARTS];
+    for (uint32_t p = 0; p < transport_->parts(); ++p) parts[p] = transport_->payload(slot, p);
+    read_checked(x_.gated[g], int(key - x_.unit_base[g]), nullptr, stats, reader, parts);
+  }
+#endif
 
   void init() {
     using Clock = std::chrono::steady_clock;
@@ -1641,17 +1757,28 @@ class CudaDgCtx final : public DgCtx {
                  x_.load_serial ? "serial" : "pipeline");
     // Whole-device budgets (ss_options.budget): every allocation below is charged before it is made, so a cap refuses
     // the open naming it; the context's charges go back when it closes, the load ring's when the open ends.
+#ifndef TS_DG_HIP
     BudgetCharges ring_charges(o_.budget);
     LoadRing ring;
+#endif
     double pinned_alloc_s = 0;
     auto pin = [&](void** p, size_t n, unsigned flags, const char* what) {
       const auto t = Clock::now();
+#ifdef TS_DG_HIP
+      mapped_alloc(p, n, flags, what);
+#else
       ck(cudaHostAlloc(p, n, flags), what);
+#endif
       pinned_alloc_s += std::chrono::duration<double>(Clock::now()-t).count();
     };
     device_ = o_.device;
+#ifdef TS_DG_HIP
+    ck(hipSetDevice(device_), "hipSetDevice");
+#else
     ck(cudaSetDevice(device_), "cudaSetDevice");
+#endif
     ck_launch(dgk::preload(), "loading the kernels");
+#ifndef TS_DG_HIP
     // The driver's module loading mode (CUDA_MODULE_LOADING): lazy loading can make the wait kernels of the gated
     // layers stall behind the engine's own first-use kernel loads (ours are loaded above). Reported, not changed.
     CUmoduleLoadingMode loading{};
@@ -1662,6 +1789,7 @@ class CudaDgCtx final : public DgCtx {
       notices_.push_back(loading_notice);
       std::fprintf(stderr, "dg_load notice: %s\n", loading_notice.c_str());
     }
+#endif
     for (size_t i = 0; i < d_.sources.size(); ++i)
       files_.push_back(open_source(d_.sources[i].path, o_, expected_source_identity(o_, i)));
     o_.source_identity_n = 0;  // read only during ss_open
@@ -1673,24 +1801,41 @@ class CudaDgCtx final : public DgCtx {
     for (const Source& src : d_.sources) max_align = std::max(max_align, src.align);
     for (uint32_t i = 0; i < x_.bounce_readers; ++i)
       bounces_.push_back(std::make_unique<DgBounce>(size_t(x_.bounce_bytes), size_t(max_align)));
+#ifdef TS_DG_HIP
+    pin(reinterpret_cast<void**>(&staging_), size_t(x_.staging_bytes), coherent, "HIP reset scratch");
+#else
     pin(reinterpret_cast<void**>(&staging_), size_t(x_.staging_bytes), cudaHostAllocPortable,  // also the reset spare
         "cudaHostAlloc (staging)");
 
+#endif
     // Device: the arena (one array per part; the guard slot last, zeroed), the table, the controls.
     for (uint64_t pb : x_.part_bytes) charges_.charge(SS_BUDGET_DEVICE, "dg arena", uint64_t(x_.slots) * pb);
     charges_.charge(SS_BUDGET_DEVICE, "dg slot table", uint64_t(x_.keys) * 4);
     charges_.charge(SS_BUDGET_DEVICE, "dg controls", uint64_t(DgLayout::ctl_words(uint32_t(x_.gated.size()))) * 4);
     for (uint64_t pb : x_.part_bytes) {
       void* a = nullptr;
+#ifdef TS_DG_HIP
+      mapped_alloc(&a, size_t(uint64_t(x_.slots) * pb), hip_slot_mem(), "HIP arena");
+      arena_.push_back(static_cast<char*>(a));
+      std::memset(at(a, uint64_t(x_.guard_slot) * pb), 0, size_t(pb));
+    }
+    mapped_alloc(reinterpret_cast<void**>(&slot_of_), size_t(x_.keys) * 4, coherent, "HIP slot table");
+#else
       ck(cudaMalloc(&a, size_t(uint64_t(x_.slots) * pb)), "cudaMalloc (arena)");
       arena_.push_back(static_cast<char*>(a));
       ck(cudaMemset(at(a, uint64_t(x_.guard_slot) * pb), 0, size_t(pb)), "cudaMemset (guard slot)");
     }
     ck(cudaMalloc(reinterpret_cast<void**>(&slot_of_), size_t(x_.keys) * 4), "cudaMalloc (slot table)");
+#endif
     const uint32_t G = uint32_t(x_.gated.size());
     const size_t ctl_words = size_t(DgLayout::ctl_words(G));
+#ifdef TS_DG_HIP
+    mapped_alloc(reinterpret_cast<void**>(&ctl_), ctl_words * 4, coherent, "HIP controls");
+    std::memset(ctl_, 0, ctl_words * 4);
+#else
     ck(cudaMalloc(reinterpret_cast<void**>(&ctl_), ctl_words * 4), "cudaMalloc (controls)");
     ck(cudaMemset(ctl_, 0, ctl_words * 4), "cudaMemset (controls)");
+#endif
     dev_.seq = ctl_;
     dev_.abort = ctl_ + 1;
     dev_.err_count = ctl_ + 2;
@@ -1701,7 +1846,11 @@ class CudaDgCtx final : public DgCtx {
     dev_.lm_any_miss = ctl_ + 5 + G + (G + 1) + 1;  // [kDgMaxParts], the last control words
     dev_.n_gated = G;
     uint32_t* ub = ctl_ + 5 + G;
+#ifdef TS_DG_HIP
+    std::memcpy(ub, x_.unit_base.data(), (G + 1) * 4);
+#else
     ck(cudaMemcpy(ub, x_.unit_base.data(), (G + 1) * 4, cudaMemcpyHostToDevice), "cudaMemcpy (unit_base)");
+#endif
     dev_.unit_base = ub;
     dev_.slot_of = slot_of_;
     dev_.timeout_ns = uint64_t(o_.dg_wait_timeout_ms) * 1000000ull;
@@ -1709,11 +1858,19 @@ class CudaDgCtx final : public DgCtx {
     // Mapped control area.
     void* mh = nullptr;
     charges_.charge(SS_BUDGET_PINNED, "dg mapped controls", x_.mapped_bytes);
+#ifdef TS_DG_HIP
+    pin(&mh, size_t(x_.mapped_bytes), coherent, "HIP mapped controls");
+#else
     pin(&mh, size_t(x_.mapped_bytes), cudaHostAllocMapped | cudaHostAllocPortable, "cudaHostAlloc (mapped)");
+#endif
     mapped_ = mh;
     std::memset(mh, 0, size_t(x_.mapped_bytes));
+#ifdef TS_DG_HIP
+    void* md = mh;
+#else
     void* md = nullptr;
     ck(cudaHostGetDevicePointer(&md, mh, 0), "cudaHostGetDevicePointer");
+#endif
     auto carve = [&](uint64_t& off, uint64_t bytes, auto** host, auto** devp) {
       using T = std::remove_pointer_t<std::remove_reference_t<decltype(*host)>>;
       *host = reinterpret_cast<T*>(at(mh, off));
@@ -1748,6 +1905,17 @@ class CudaDgCtx final : public DgCtx {
     dev_.began = words_d + 5;
     dev_.m_err_count = words_d + 6;
 
+#ifdef TS_DG_HIP
+    // Queue indices have no backing buffers. Optional landing blocks follow them.
+    blocks_.resize(x_.S);
+    charges_.charge(SS_BUDGET_PINNED, "dg landing blocks", uint64_t(x_.L) * x_.host_stride);
+    for (uint32_t i = 0; i < x_.L; ++i) {
+      void* block = nullptr;
+      pin(&block, size_t(x_.host_stride), coherent, "HIP landing block");
+      chunks_.push_back(block);
+      blocks_.push_back(static_cast<char*>(block));
+    }
+#else
     // Pinned blocks: P + Q of the host stride, in chunks of at most 1 GiB; three-tier: then one chunk of the file
     // reads' staging buffers, block indices blocks .. blocks + S - 1; then the landing blocks (dg_landing_blocks) in
     // chunks of at most 1 GiB, block indices blocks + S .. blocks + S + L - 1.
@@ -1818,6 +1986,7 @@ class CudaDgCtx final : public DgCtx {
       print_pinned(elapsed());
     }
 
+#endif
     const auto touch_start = Clock::now();
     // Reads first-touch payload pages in parallel; spare blocks are filled on use.
     // cudaHostAlloc already locks the pages. No serial write sweep is needed.
@@ -1825,9 +1994,16 @@ class CudaDgCtx final : public DgCtx {
                  std::chrono::duration<double>(Clock::now()-touch_start).count());
 
     // The core: residents in slots 0..R-1, every other unit in a block (key order), spares free.
+#ifndef TS_DG_HIP
     charges_.charge(SS_BUDGET_PINNED, "dg table staging", uint64_t(x_.keys ? x_.keys : 1) * 4);
-    transport_ = std::make_unique<CudaTransport>(x_, arena_, slot_of_, dev_.ready, blocks_, staging_, o_.dg_flush_ready != 0);
+#endif
+    transport_ = std::make_unique<DeviceTransport>(x_, arena_, slot_of_, dev_.ready, blocks_, staging_, o_.dg_flush_ready != 0);
+#ifdef TS_DG_HIP
+    transport_->slot_reader = [this](uint32_t r, uint32_t k, int32_t slot) { read_slot(r, k, slot); };
+    transport_->set_lm_ready(m_.lm_ready);
+#else
     transport_->set_lm_ready(dev_.lm_ready);
+#endif
     DgConfig c;
     for (int L : x_.gated) c.n_units.push_back(uint32_t(d_.layers[size_t(L)].n_units));
     c.persistent_slots = x_.persistent_slots;
@@ -1940,12 +2116,19 @@ class CudaDgCtx final : public DgCtx {
       // the kernels' stamps: a small mapped buffer of its own (diagnostics only, not billed)
       void* h = nullptr;
       charges_.charge(SS_BUDGET_PINNED, "dg diag stamps", uint64_t(G) * 4 * sizeof(unsigned long long));
+#ifdef TS_DG_HIP
+      pin(&h, size_t(G) * 4 * sizeof(unsigned long long), coherent, "HIP diag stamps");
+      gts_h_ = static_cast<unsigned long long*>(h);
+      std::memset(h, 0, size_t(G) * 4 * sizeof(unsigned long long));
+      void* d = h;
+#else
       ck(cudaHostAlloc(&h, size_t(G) * 4 * sizeof(unsigned long long), cudaHostAllocMapped | cudaHostAllocPortable),
          "cudaHostAlloc (diag stamps)");
       gts_h_ = static_cast<unsigned long long*>(h);
       std::memset(h, 0, size_t(G) * 4 * sizeof(unsigned long long));
       void* d = nullptr;
       ck(cudaHostGetDevicePointer(&d, h, 0), "cudaHostGetDevicePointer (diag stamps)");
+#endif
       dev_.gts = static_cast<unsigned long long*>(d);
     }
     diag_.assign(G, LayerDiag{});
@@ -1953,6 +2136,13 @@ class CudaDgCtx final : public DgCtx {
     const auto fill_start = Clock::now();
     auto read_start = fill_start;
     DgLoadStats load;
+#ifdef TS_DG_HIP
+    // Placement may differ from the planned keys when the engine supplies a seed.
+    for (uint32_t k = 0; k < x_.keys; ++k)
+      if (core_->slot_of(k) >= 0) read_slot(0, k, core_->slot_of(k), &load);
+    load.payload_bytes = uint64_t(x_.keys - core_->file_units()) * x_.unit_bytes;
+    load.read_seconds = std::chrono::duration<double>(Clock::now()-fill_start).count();
+#else
     uint64_t pipeline_h2d_bytes = 0;
     if (x_.load_serial) {
       for (uint32_t g = 0; g < G; ++g) {
@@ -2014,6 +2204,7 @@ class CudaDgCtx final : public DgCtx {
       load.h2d_bytes = pipeline_h2d_bytes;
       ck(cudaStreamSynchronize(ring.stream), "startup H2D done");
     }
+#endif
     const double read_done = std::chrono::duration<double>(read_start-start).count()+load.read_seconds;
     std::fprintf(stderr, "dg_load expert_read_done_s=%.6f payload_bytes=%llu read_bytes=%llu read_calls=%llu read_s=%.6f read_GBps=%.3f payload_GBps=%.3f h2d_bytes=%llu h2d_done_s=%.6f bounce_bytes=%llu hash_s=%.6f\n",
                  read_done, (unsigned long long)load.payload_bytes,
@@ -2024,7 +2215,9 @@ class CudaDgCtx final : public DgCtx {
                  (unsigned long long)load.bounce_bytes, load.hash_seconds);
     for (size_t i = 0; i < files_.size(); ++i)
       std::fprintf(stderr, "dg_load source=%llu direct=%d\n", (unsigned long long)i, files_[i]->physical_direct() ? 1 : 0);
+#ifndef TS_DG_HIP
     ring.release();
+#endif
     transport_->upload_table(core_->table().data(), x_.keys);
     core_->check();
     steps_.init(G);
@@ -2046,7 +2239,11 @@ class CudaDgCtx final : public DgCtx {
     sc.boost = int(o_.dg_service_boost);
     sc.diag = o_.dg_diag != 0;
     const int dev = device_;
+#ifdef TS_DG_HIP
+    sc.bind = [dev] { ck(hipSetDevice(dev), "hipSetDevice (service)"); };
+#else
     sc.bind = [dev] { ck(cudaSetDevice(dev), "cudaSetDevice (service)"); };
+#endif
     svc_ = std::make_unique<DgService>(core_.get(), m_, sc);
     svc_->start();
     std::fprintf(stderr, "dg_load total_s=%.6f\n", elapsed());
@@ -2095,6 +2292,16 @@ class CudaDgCtx final : public DgCtx {
     svc_.reset();
     core_.reset();
     transport_.reset();
+#ifdef TS_DG_HIP
+    for (char* a : arena_) (void)hipHostFree(a);
+    arena_.clear();
+    if (slot_of_) (void)hipHostFree(slot_of_);
+    if (ctl_) (void)hipHostFree(ctl_);
+    if (mapped_) (void)hipHostFree(mapped_);
+    for (void* c : chunks_) (void)hipHostFree(c);
+    if (staging_) (void)hipHostFree(staging_);
+    if (gts_h_) (void)hipHostFree(gts_h_);
+#else
     for (char* a : arena_) cudaFree(a);
     arena_.clear();
     if (slot_of_) cudaFree(slot_of_);
@@ -2103,6 +2310,7 @@ class CudaDgCtx final : public DgCtx {
     for (void* c : chunks_) cudaFreeHost(c);
     if (staging_) cudaFreeHost(staging_);
     if (gts_h_) cudaFreeHost(gts_h_);
+#endif
     slot_of_ = nullptr;
     ctl_ = nullptr;
     mapped_ = nullptr;
@@ -2132,7 +2340,7 @@ class CudaDgCtx final : public DgCtx {
   std::vector<void*> chunks_;
   std::unique_ptr<DgBlockAlloc> block_alloc_;  // the overlap's helper, during the open only
   std::vector<char*> blocks_;
-  std::unique_ptr<CudaTransport> transport_;
+  std::unique_ptr<DeviceTransport> transport_;
   std::unique_ptr<DgCore> core_;
   // dg_disk_queue_adapt: 0 off, 1 adapting (the pool's controller), 2 declined (adapt_why_)
   uint32_t adapt_ = 0;
@@ -2168,14 +2376,23 @@ class CudaDgCtx final : public DgCtx {
 
 }  // namespace
 
-std::unique_ptr<DgCtx> open_dg_ctx(const Desc& d, const Plan& p, const ss_options& o) {
-  if (o.backend != SS_BACKEND_CUDA) {
-    (void)dg_layout(d, p, o);
-    fail(SS_E_UNSUPPORTED, "device-gated: needs the CUDA backend");
-  }
-  return std::make_unique<CudaDgCtx>(d, p, o);
-}
+#endif
 
+#ifdef TS_DG_HIP
+std::unique_ptr<DgCtx> open_hip_dg_ctx(const Desc& d, const Plan& p, const ss_options& o) {
+  return std::make_unique<DeviceDgCtx>(d, p, o);
+}
+#else
+std::unique_ptr<DgCtx> open_dg_ctx(const Desc& d, const Plan& p, const ss_options& o) {
+#ifdef SS_WITH_HIP
+  if (o.backend == SS_BACKEND_HIP) return open_hip_dg_ctx(d, p, o);
+#endif
+#ifdef SS_WITH_CUDA
+  if (o.backend == SS_BACKEND_CUDA) return std::make_unique<DeviceDgCtx>(d, p, o);
+#endif
+  (void)dg_layout(d, p, o);
+  fail(SS_E_UNSUPPORTED, "device-gated: needs the CUDA backend or HIP backend enabled for the selected device");
+}
 #endif
 
 }  // namespace ts

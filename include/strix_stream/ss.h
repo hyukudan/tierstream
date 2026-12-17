@@ -615,7 +615,7 @@ static inline ss_status ss_stats_snapshot(const ss_ctx* c, ss_layer_stats* total
 SS_API ss_status ss_stats_snapshot_json(const ss_ctx* c, char** out_json, size_t* out_len);
 
 /* ---------------------------------------------------------------------------------------------------------------
- * Device-gated decode (docs/design.md §3.7; CUDA backend, tier_mode EXCLUSIVE, policy LRU or SCORED, pin_planned 0).
+ * Device-gated decode (docs/design.md §3.7; CUDA EXCLUSIVE or HIP INCLUSIVE with disk tier and no pinned tier, pin_planned 0).
  *
  * Sequence: ss_begin authorizes exactly one step (its begin kernel compares its sequence with the host's; any other
  * step is aborted on the device and reads only the guard slot). ss_begin and ss_end also check that no step ran
@@ -944,7 +944,7 @@ static inline void ss_dg_winpf_defaults(ss_dg_winpf_params* p) { ss_dg_winpf_def
 SS_API ss_status ss_dg_winpf_set(ss_ctx* c, const ss_dg_winpf_params* p);
 /* Between tokens (see above). weights may be NULL (all 1). At most SS_DG_MAX_IDS rows per window. */
 SS_API ss_status ss_dg_window_hint(ss_ctx* c, const int32_t* symbols, const float* weights, uint32_t rows);
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(__HIPCC__)
 /* The slot an engine kernel reads exported unit `id` of gated layer g from, after ss_dg_enqueue_wait(g): the zeroed
  * guard slot when the token was aborted or the id is out of range (every read stays in bounds; the token is then
  * refused). An absent entry without abort cannot happen when the protocol is followed: it is reported (absent_err)
@@ -969,8 +969,12 @@ static __device__ __forceinline__ int32_t ss_dg_slot_if_ready(const ss_dg_device
   if (*(volatile const uint32_t*)v->abort) return (int32_t)v->guard_slot;
   const uint32_t b = v->unit_base[g];
   if ((uint32_t)id >= v->unit_base[g + 1] - b) return (int32_t)v->guard_slot;
+#if defined(__HIPCC__)
+  const int32_t s = __hip_atomic_load(v->slot_of + b + (uint32_t)id, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
   int32_t s;
   asm volatile("ld.acquire.sys.global.s32 %0, [%1];" : "=r"(s) : "l"(v->slot_of + b + (uint32_t)id) : "memory");
+#endif
   return s >= 0 ? s : -1;
 }
 #endif

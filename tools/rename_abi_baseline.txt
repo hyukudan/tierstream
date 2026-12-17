@@ -219,3 +219,5 @@ ss.h-sha256 16eafd3349137e70a5b26718f186cace35e4e27fc1428bc5c410b8e01a9f560c
 ss.h-sha256 8727329f8a7c06a737efe01bd93e28684b66ca2d7312f2062ff44135ce26a515
 # bank keep at the middle (additive: dg_bank_keep accepts 2, appended SS_DG_BANK_KEEP_MID; comment)
 ss.h-sha256 5536549c4636372cdfc59d7aa687984f824a3081e16e61a6ba834febb0ad27e2
+# HIP device-gated slot helpers (device-only, no ABI declaration or structure changes)
+ss.h-sha256 318682f37dc36a3468f42bbb6e1f987d5d3c6af3f252c093c55fcd07589c8491

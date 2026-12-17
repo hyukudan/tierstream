@@ -77,6 +77,10 @@ class DgTransport {
     read_unit(key, block);
     return nullptr;
   }
+  // UMA may read straight into the reserved slot. Other transports stage as usual.
+  virtual void* read_slot_begin(uint32_t key, int32_t block, int32_t /*slot*/) {
+    return read_unit_begin(key, block);
+  }
   virtual uint64_t read_unit_end(void* handle) {
     (void)handle;
     return 0;

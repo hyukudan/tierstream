@@ -120,7 +120,8 @@ DgLoadStats dg_load_pipeline(const Desc& d, const std::vector<DgLoadUnit>& units
 // xxh64 of the unit's bytes into digest (computed once every part landed, in part order).
 void dg_read_unit(const Desc& d, const std::vector<std::unique_ptr<SourceFile>>& files, int layer, int unit,
                   void* dst, void* bounce, uint64_t bounce_bytes, bool hash, uint64_t* digest,
-                  DgLoadStats* stats = nullptr, bool parallel = true, uint64_t subread = 0);
+                  DgLoadStats* stats = nullptr, bool parallel = true, uint64_t subread = 0,
+                  char* const* slot_parts = nullptr);
 
 // One unit read as a sequence of chunks (a landing read that yields its reader between them, dg_landing_chunk): the
 // same bytes into the same destination as dg_read_unit, part by part in order, each part cut at file offsets that are

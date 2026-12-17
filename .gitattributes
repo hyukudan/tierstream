@@ -1,0 +1,3 @@
+# These files are checked byte-for-byte by the ABI and device profile tests.
+/include/strix_stream/ss.h text eol=lf
+/profiles/*.json text eol=lf

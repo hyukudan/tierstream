@@ -1,15 +1,34 @@
 // Device-gated decode mode: kernels (dg_kernels.hpp). Port of wdsrtx's StreamSite kernels (ds41/rtx-replica a8cccdc7,
 // src/cuda/ds41_stream_site.cu) with the library's sticky abort: begin, export, predict, wait, end.
 
+#ifdef TS_DG_HIP
+#include <hip/hip_runtime.h>
+using cudaStream_t = hipStream_t;
+#else
 #include <cuda_runtime.h>
+#endif
+#include <initializer_list>
 
 #include "dg_kernels.hpp"
 
 namespace ts {
+#ifdef TS_DG_HIP
+namespace hip_dgk {
+#else
 namespace dgk {
+#endif
 
 namespace {
 
+#ifdef TS_DG_HIP
+__device__ __forceinline__ unsigned long long gtimer() {
+  return wall_clock64() * 10ull;  // gfx1151 realtime counter, 100 MHz -> ns
+}
+template <typename T>
+__device__ __forceinline__ T ld_acquire_sys(const T* p) {
+  return __hip_atomic_load(p, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+#else
 __device__ __forceinline__ unsigned long long gtimer() {
   unsigned long long t;
   asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
@@ -27,6 +46,8 @@ __device__ __forceinline__ int32_t ld_acquire_sys(const int32_t* p) {
   asm volatile("ld.acquire.sys.global.s32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
   return v;
 }
+
+#endif
 
 // The first error of the token wins the code; abort is sticky (a failed token poisons the context). err_count counts
 // the wait timeouts (ss_dg_stats.device_timeouts).
@@ -215,7 +236,11 @@ __global__ void spin_kernel(unsigned long long ns) {
   }
 }
 
+#ifdef TS_DG_HIP
+int last() { return int(hipGetLastError()); }
+#else
 int last() { return int(cudaGetLastError()); }
+#endif
 
 }  // namespace
 
@@ -257,12 +282,20 @@ int launch_spin(unsigned long long ns, void* s) {
 }
 
 int preload() {
+#ifdef TS_DG_HIP
+  hipFuncAttributes a;
+#else
   cudaFuncAttributes a;
+#endif
   for (const void* f : {(const void*)begin_kernel, (const void*)export_kernel, (const void*)predict_kernel,
                         (const void*)wait_kernel, (const void*)end_kernel, (const void*)spin_kernel,
                         (const void*)export_part_kernel, (const void*)wait_part_kernel, (const void*)end_layer_kernel}) {
-    const cudaError_t e = cudaFuncGetAttributes(&a, f);
-    if (e != cudaSuccess) return int(e);
+#ifdef TS_DG_HIP
+    const auto e = hipFuncGetAttributes(&a, f);
+#else
+    const auto e = cudaFuncGetAttributes(&a, f);
+#endif
+    if (e) return int(e);
   }
   return 0;
 }

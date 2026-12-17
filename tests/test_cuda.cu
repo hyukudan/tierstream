@@ -200,6 +200,9 @@ std::vector<int32_t> route(std::mt19937& g, int E, int k, int rows) {
 // unknown (the gate ended before the H2D was submitted, or a query failed). Measured once per process. A test whose
 // hazard needs an H2D to overtake a held write-back can only observe it when this is 1.
 int h2d_overtakes_held_d2h() {
+#if SS_TEST_UNIFIED
+  return -1;  // no copy engines on the mapped slot path
+#else
   static int cached = -2;
   if (cached != -2) return cached;
   const size_t n = 8192;
@@ -254,6 +257,7 @@ int h2d_overtakes_held_d2h() {
   for (cudaStream_t s : {gs, wb, cp}) cudaStreamDestroy(s);
   cached = obs;
   return obs;
+#endif
 }
 
 // exclusive: every unit resident or pinned (slots + blocks cover the model), the victims written back D2H while the
@@ -710,9 +714,9 @@ std::vector<std::pair<int, int>> ra_writeback_run(int mutation, bool* landed_whi
   CHECK_OK(ss_release(r.c, 2, gpu.s));
   CHECK_OK(ss_end(r.c));
   wrong = gpu.verify(mutation == 0);
-  cudaStreamSynchronize(gate_s);
-  cudaEventDestroy(gate);
-  cudaStreamDestroy(gate_s);
+  CU(cudaStreamSynchronize(gate_s));
+  CU(cudaEventDestroy(gate));
+  CU(cudaStreamDestroy(gate_s));
   return wrong;
 }
 
@@ -823,9 +827,9 @@ TEST(cuda_exclusive_discard_mixed_admission) {
   CHECK_OK(ss_stats_exclusive(r.c, &x));
   CHECK_EQ(t.evicted, x.writebacks + x.discards);
   CHECK_EQ(x.deferred, uint64_t(0));
-  cudaStreamSynchronize(gate_s);
-  cudaEventDestroy(gate);
-  cudaStreamDestroy(gate_s);
+  CU(cudaStreamSynchronize(gate_s));
+  CU(cudaEventDestroy(gate));
+  CU(cudaStreamDestroy(gate_s));
 }
 
 TEST(cuda_readahead_copy_dependencies) {

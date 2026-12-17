@@ -354,9 +354,10 @@ static void append_subreads(std::vector<RawFile::Piece>& pieces, const SourceFil
 
 void dg_read_unit(const Desc& d, const std::vector<std::unique_ptr<SourceFile>>& files, int layer, int unit,
                   void* dst, void* bounce, uint64_t bounce_bytes, bool hash, uint64_t* digest, DgLoadStats* stats,
-                  bool parallel, uint64_t subread) {
+                  bool parallel, uint64_t subread, char* const* slot_parts) {
   const Layer& l = d.layers[size_t(layer)];
   auto out_of = [&](size_t i) {
+    if (slot_parts) return slot_parts[i];
     uint64_t pos = 0;
     for (size_t j = 0; j < i; ++j) pos += l.parts[j].bytes;
     return static_cast<char*>(dst) + pos;

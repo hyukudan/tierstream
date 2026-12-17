@@ -1286,7 +1286,7 @@ bool DgCore::fetch_impl(uint32_t g, uint32_t unit, bool prefetch, bool budgeted)
       stage = bank ? keep_block() : -1;  // dg_bank_keep: into its RAM home (no staging buffer), else staged
       if (stage < 0) stage = take_stage();
       const auto t0 = std::chrono::steady_clock::now();
-      h = t_->read_unit_begin(k, stage);
+      h = t_->read_slot_begin(k, stage, slot);
       st_.disk_read_ns += uint64_t(
           std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
     } catch (...) {  // nothing begun for this key: its slot goes back (a bank slot stays used, unpublished)
@@ -2530,7 +2530,7 @@ DgCore::ResidentResult DgCore::make_resident(uint32_t g, const std::vector<uint3
         void* h = nullptr;
         const auto tb = std::chrono::steady_clock::now();
         try {
-          h = t_->read_unit_begin(k, stage);
+          h = t_->read_slot_begin(k, stage, slot);
         } catch (...) {
           timed(tb);
           io_error = true;
