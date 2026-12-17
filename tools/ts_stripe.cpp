@@ -247,13 +247,69 @@ void clean_partials(const fs::path& dir, const std::string& base) {
   }
 }
 
-std::vector<uint64_t> placement(const fs::path& ranges, const std::string& base, uint64_t size, uint64_t chunk) {
+// Drive zero is the complete primary. Materialize one secondary per invocation.
+std::array<size_t, 8> schedule(const std::vector<int64_t>& weights) {
+  // Published C:E:D schedules, including the guard-layer redistribution.
+  if (weights == std::vector<int64_t>{2, 3, 3}) return {2, 1, 2, 0, 1, 2, 1, 0};
+  if (weights == std::vector<int64_t>{2, 3, 0}) return {1, 0, 1, 1, 0, 1, 0, 1};
+  std::array<size_t, 8> result{};
+  std::vector<int64_t> credit(weights.size());
+  int64_t total = 0;
+  for (auto w : weights) total += w;
+  for (auto& drive : result) {
+    for (size_t i = 0; i < weights.size(); ++i) credit[i] += weights[i];
+    drive = size_t(std::max_element(credit.begin(), credit.end()) - credit.begin());
+    credit[drive] -= total;
+  }
+  return result;
+}
+
+std::vector<uint64_t> weighted_placement(const ts::Json& j, uint64_t size, ts::StripeGrid& grid) {
+  grid = ts::expert_grid(ts::json_u64(field(j, "expert_bytes"), "expert_bytes"), size);
+  const uint64_t per_layer = ts::json_u64(field(j, "experts_per_layer"), "experts_per_layer");
+  const auto& w = field(j, "weights");
+  const auto drive = ts::json_u64(field(j, "drive"), "drive");
+  require(per_layer && grid.count(size) <= ts::kStripeMaxChunks && w.is_array() &&
+          w.arr.size() <= SS_MFILE_MAX_LOCATIONS && drive && drive < w.arr.size(),
+          SS_E_DESC, "invalid expert count, weights or secondary drive");
+  std::vector<int64_t> weights;
+  for (const auto& item : w.arr) {
+    auto weight = ts::json_u64(item, "weight");
+    require(weight && weight <= UINT32_MAX, SS_E_DESC, "invalid drive weight");
+    weights.push_back(int64_t(weight));
+  }
+  const auto normal = schedule(weights);
+  const uint64_t excluded = j.find("exclude_drive") ? ts::json_u64(field(j, "exclude_drive"), "exclude_drive")
+                                                   : weights.size() - 1;
+  require(excluded && excluded < weights.size(), SS_E_DESC, "invalid excluded secondary");
+  weights[size_t(excluded)] = 0;
+  const auto guard = schedule(weights);
+  std::vector<bool> guarded(size_t((size / grid.expert_bytes - 1) / per_layer + 1));
+  if (const auto* layers = j.find("exclude_drives_on_layers")) {
+    require(layers->is_array(), SS_E_DESC, "expected layer array");
+    for (const auto& layer : layers->arr) {
+      auto id = ts::json_u64(layer, "layer");
+      require(id < guarded.size(), SS_E_DESC, "excluded layer out of range");
+      guarded[size_t(id)] = true;
+    }
+  }
+  std::vector<uint64_t> chunks;
+  for (uint64_t c = 0; c < grid.count(size); ++c) {
+    const auto& map = guarded[size_t(c / 8 / per_layer)] ? guard : normal;
+    if (map[c % 8] == drive) chunks.push_back(c);
+  }
+  return chunks;
+}
+
+std::vector<uint64_t> placement(const fs::path& ranges, const std::string& base, uint64_t size, uint64_t chunk,
+                                ts::StripeGrid* grid = nullptr) {
   const auto j = ts::json_parse(read_text(ranges));
-  require(ts::json_str(field(j, "schema"), "schema") == "tierstream/stripe-ranges-v1", SS_E_DESC,
-          "invalid stripe ranges schema");
+  const auto schema = ts::json_str(field(j, "schema"), "schema");
   require(ts::json_str(field(j, "primary"), "primary") == base &&
               ts::json_u64(field(j, "size"), "size") == size, SS_E_DESC, "ranges primary basename or size mismatch");
   require(size <= ts::kStripeMaxPrimary, SS_E_DESC, "primary too large");
+  if (schema == "tierstream/stripe-ranges-v2" && grid) return weighted_placement(j, size, *grid);
+  require(schema == "tierstream/stripe-ranges-v1", SS_E_DESC, "invalid stripe ranges schema");
   const uint64_t count = (size + chunk - 1) / chunk;
   require(count <= ts::kStripeMaxChunks, SS_E_DESC, "too many primary chunks");
   const auto& a = field(j, "ranges");
@@ -346,7 +402,7 @@ bool verify_slots(const fs::path& path, const ts::StripeManifest& m, const ts::R
   for (const auto& run : m.runs) {
     for (uint64_t i = 0; i < run.count; ++i) {
       const uint64_t c = run.first_chunk + i, slot = run.first_slot + i;
-      const uint64_t logical = std::min(m.chunk_bytes, m.primary_size - c * m.chunk_bytes);
+      const uint64_t logical = m.grid().length(c, m.primary_size);
       bool match = data.read(b.get(), m.chunk_bytes, slot * m.chunk_bytes) == m.chunk_bytes &&
                    ts::xxh64(b.get(), size_t(logical)) == m.hashes[size_t(slot)];
       // Padding is part of the physical format, even though it is excluded from the logical hash.
@@ -354,7 +410,7 @@ bool verify_slots(const fs::path& path, const ts::StripeManifest& m, const ts::R
         for (uint64_t k = logical; k < m.chunk_bytes; ++k) if (b.get()[k]) { match = false; break; }
       }
       if (check_primary) {
-        match = primary->read(p.get(), (logical + 4095) / 4096 * 4096, c * m.chunk_bytes) >= logical &&
+        match = primary->read(p.get(), (logical + 4095) / 4096 * 4096, m.grid().offset(c)) >= logical &&
                 ts::xxh64(p.get(), size_t(logical)) == m.hashes[size_t(slot)] && match;
       }
       if (!match) {
@@ -383,7 +439,9 @@ void make_stripe(const fs::path& primary_path, const fs::path& ranges, const fs:
   const auto base = path_text(primary_path.filename());
   // Digest components contain only hex digits; validate the derived name before any copy or output mutation.
   ts::stripe_data_name_validate(base, base + ".stripe-0000000000000000-00000000.data");
-  auto chunks = placement(ranges, base, primary.size(), chunk);
+  ts::StripeGrid grid{chunk, 0};
+  auto chunks = placement(ranges, base, primary.size(), chunk, &grid);
+  chunk = grid.chunk_bytes;
   fs::create_directories(dir);
   require(!fs::equivalent(dir, fs::absolute(primary_path).parent_path()), SS_E_INVALID,
           "output directory is the primary directory");
@@ -400,12 +458,14 @@ void make_stripe(const fs::path& primary_path, const fs::path& ranges, const fs:
 
   ts::StripeManifest m;
   m.chunk_bytes = chunk;
+  m.expert_bytes = grid.expert_bytes;
   m.primary_basename = base;
   m.primary_size = primary.size();
   m.data_size = data_size;
   // Hash the canonical chunk list incrementally; include the grid size so different grids cannot reuse a name.
   ts::Xxh64 list_hash;
   const auto prefix = "{\"chunk_bytes\":" + std::to_string(chunk) + ",\"chunks\":[";
+  if (grid.expert_bytes) list_hash.update(&grid.expert_bytes, sizeof(grid.expert_bytes));
   list_hash.update(prefix.data(), prefix.size());
   for (size_t slot = 0; slot < chunks.size(); ++slot) {
     const uint64_t c = chunks[slot];
@@ -442,12 +502,12 @@ void make_stripe(const fs::path& primary_path, const fs::path& ranges, const fs:
     std::array<Pending, kDepth> reads, writes;
     for (auto& r : reads) r.bytes = buffer(chunk);
     for (auto& w : writes) w.bytes = buffer(chunk);
-    const uint64_t count = (primary.size() + chunk - 1) / chunk;
+    const uint64_t count = grid.count(primary.size());
     auto start_read = [&](uint64_t c, Pending& r) {
       char* dst = r.bytes.get();
-      const uint64_t logical = std::min(chunk, primary.size() - c * chunk);
+      const uint64_t logical = grid.length(c, primary.size());
       r.io = read_pool.submit([&, c, logical, dst]() {
-        require(primary.read(dst, (logical + 4095) / 4096 * 4096, c * chunk) >= logical,
+        require(primary.read(dst, (logical + 4095) / 4096 * 4096, grid.offset(c)) >= logical,
                 SS_E_IO, "short primary read at chunk " + std::to_string(c));
       });
     };
@@ -456,7 +516,7 @@ void make_stripe(const fs::path& primary_path, const fs::path& ranges, const fs:
     for (uint64_t c = 0; c < count; ++c) {
       require(c < fail_after, SS_E_IO, "injected failure after " + std::to_string(c) + " chunks");
       auto& r = reads[size_t(c % kDepth)];
-      const uint64_t logical = std::min(chunk, primary.size() - c * chunk);
+      const uint64_t logical = grid.length(c, primary.size());
       bool read_ok = true;
       try { r.io.get(); } catch (const std::exception& e) { read_ok = false; record_error(e); }
       if (read_ok) sha.update(r.bytes.get(), size_t(logical));

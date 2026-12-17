@@ -61,7 +61,7 @@ DgLoadStats dg_load_pipeline(const Desc& d, const std::vector<DgLoadUnit>& input
     const std::function<void(size_t, const std::vector<DgLoadCopy>&)>& submit,
     const std::vector<std::unique_ptr<SourceFile>>* sources, DgBlockAlloc* blocks) {
   const auto start = std::chrono::steady_clock::now();
-  require(!buffers.empty() && readers > 0, SS_E_INVALID, "startup loader: empty pipeline");
+  require(readers > 0, SS_E_INVALID, "startup loader: no readers");
   require(!sources || sources->size() == d.sources.size(), SS_E_INVALID, "startup loader: source count differs");
   const bool covering = direct || (sources && std::any_of(sources->begin(), sources->end(),
       [](const std::unique_ptr<SourceFile>& f) { return f->direct(); }));
@@ -79,7 +79,8 @@ DgLoadStats dg_load_pipeline(const Desc& d, const std::vector<DgLoadUnit>& input
   for (size_t i = 0; i < units.size();) {
     const auto& u = units[i];
     const uint64_t bytes = d.layers[size_t(u.layer)].unit_bytes;
-    require(bytes && buffer_bytes >= bytes, SS_E_CAPACITY, "startup loader: buffer smaller than one expert");
+    require(bytes && (u.slot < 0 || (!buffers.empty() && buffer_bytes >= bytes)), SS_E_CAPACITY,
+            "startup loader: buffer smaller than one expert");
     uint64_t slack = 0;
     for (const auto& p : d.layers[size_t(u.layer)].parts) slack += 3*std::max<uint64_t>(4096, d.sources[size_t(p.source)].align);
     // Reserve worst-case covering slack per range; a one-unit tight ring still
@@ -123,16 +124,13 @@ DgLoadStats dg_load_pipeline(const Desc& d, const std::vector<DgLoadUnit>& input
   auto worker = [&] {
     try {
       std::vector<std::unique_ptr<SourceFile>> files;
-      uint64_t alignment = 4096;
+      std::vector<std::unique_ptr<File>> buffered(d.sources.size());
       for (size_t i = 0; i < d.sources.size(); ++i) {
         const auto& src = d.sources[i];
         // a worker's own handle on the same file as the context's open source (bound, identity checked)
         files.push_back(open_source(src.path, direct, sources ? (*sources)[i]->session() : nullptr,
                                     sources ? (*sources)[i]->identity() : FileIdentity()));
-        alignment = std::max(alignment, src.align);
       }
-      const uint64_t bounce_bytes = std::max<uint64_t>(1ull << 20, 4 * alignment);
-      std::unique_ptr<DgBounce> bounce; // allocated only if a destination cannot hold covering-read slack
       for (;;) {
         Batch b{}; size_t bi = 0;
         bool done = false;
@@ -232,7 +230,7 @@ DgLoadStats dg_load_pipeline(const Desc& d, const std::vector<DgLoadUnit>& input
             }
           }
         } else spans = std::move(ranges);
-        uint64_t actual = 0, calls = 0, bounced = 0;
+        uint64_t actual = 0, calls = 0;
         for (size_t s = 0; s < spans.size();) {
           Span a = spans[s++];
           // Merge only when both disk range and destination are adjacent. Host homes
@@ -257,17 +255,14 @@ DgLoadStats dg_load_pipeline(const Desc& d, const std::vector<DgLoadUnit>& input
             read(aligned, n, a.offset-delta, delta+a.bytes);
             std::memmove(a.dst, aligned+delta, size_t(a.bytes));
           } else {
-            require(a.bytes <= file.size()-a.offset, SS_E_IO, "startup loader: source range past EOF");
-            if (!bounce) bounce = std::make_unique<DgBounce>(size_t(bounce_bytes), size_t(alignment));
-            bounced += a.bytes;
-            const uint64_t cap = (bounce_bytes - 2*al) / al * al;
-            for (uint64_t c = 0; c < a.bytes;) {
-              const uint64_t n = std::min(cap, a.bytes-c);
-              const uint64_t off = (a.offset+c)/al*al, delta = a.offset+c-off;
-              const uint64_t end = (a.offset+c+n+al-1)/al*al;
-              read(bounce->p, end-off, off, delta+n);
-              std::memcpy(a.dst+c, bounce->p+delta, size_t(n)); c += n;
-            }
+            // Neither a permanent block nor a tight ring slot can grow to
+            // accommodate sector padding. Read exact bytes into the final span.
+            auto& exact = buffered[a.source];
+            if (!exact) exact = File::buffered_view(d.sources[a.source].path, file.identity());
+            const auto got = exact->pread(a.dst, a.bytes, a.offset);
+            actual += got;
+            ++calls;
+            require(got == a.bytes, SS_E_IO, "startup loader: short exact read");
           }
         }
         const auto hash_start = std::chrono::steady_clock::now();
@@ -289,7 +284,6 @@ DgLoadStats dg_load_pipeline(const Desc& d, const std::vector<DgLoadUnit>& input
           std::lock_guard<std::mutex> lk(mu);
           stats.payload_bytes += uint64_t(b.count)*layer.unit_bytes;
           stats.read_bytes += actual; stats.read_calls += calls;
-          stats.bounce_bytes += bounced;
           stats.hash_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now()-hash_start).count();
           stats.read_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
           if (b.resident) {
@@ -307,6 +301,13 @@ DgLoadStats dg_load_pipeline(const Desc& d, const std::vector<DgLoadUnit>& input
     { std::lock_guard<std::mutex> lk(mu); --live; }
     cv.notify_all();
   };
+  if (readers == 1 && batches.empty()) {
+    // Serial startup also reads warm homes in place, without a ring or helper.
+    live = 1;
+    worker();
+    if (error) std::rethrow_exception(error);
+    return stats;
+  }
   std::vector<std::thread> threads;
   auto join = [&] { for (auto& t : threads) if (t.joinable()) t.join(); };
   try {
@@ -340,13 +341,19 @@ DgLoadStats dg_load_pipeline(const Desc& d, const std::vector<DgLoadUnit>& input
 // Partial chunks and plain files retain the requested parallelism.
 static void append_subreads(std::vector<RawFile::Piece>& pieces, const SourceFile& f, char* out,
                             uint64_t off, uint64_t n, uint64_t subread) {
-  const uint64_t grid = f.piece_grid(), verify = f.verify_grid();
+  const auto session = f.session();
+  const StripeGrid grid = session ? session->stripe_grid() : StripeGrid{f.piece_grid(), 0};
+  const bool verify = f.verify_grid() != 0;
   for (uint64_t at = 0; at < n;) {
     const uint64_t pos = off + at;
     uint64_t len = std::min(subread, n - at);
-    if (grid) len = std::min(len, grid - pos % grid);
-    if (verify && pos % verify == 0 && n - at >= std::min(verify, f.size() - pos))
-      len = std::min(verify, n - at);
+    if (grid.chunk_bytes) {
+      const auto c = grid.index(pos);
+      const auto remaining = grid.offset(c + 1) - pos;
+      len = std::min(len, remaining);
+      if (verify && pos == grid.offset(c) && n - at >= std::min(remaining, f.size() - pos))
+        len = std::min(remaining, n - at);
+    }
     pieces.push_back({out + at, pos, len});
     at += len;
   }
@@ -459,8 +466,14 @@ uint64_t dg_read_unit_chunk(const Desc& d, const std::vector<std::unique_ptr<Sou
                                                      ") part " + part.name + " is past the end of its source");
     // the step: the chunk in whole alignment units; on a re-checking session whole stripe chunks
     uint64_t step = std::max(al, c.chunk / al * al);
-    if (const uint64_t grid = f.verify_grid()) step = step >= grid ? step / grid * grid : grid;
-    const uint64_t end = std::min(part.bytes, ((F + c.at) / step + 1) * step - F);
+    uint64_t boundary = ((F + c.at) / step + 1) * step;
+    if (const uint64_t bytes = f.verify_grid()) {
+      const auto session = f.session();
+      const StripeGrid grid = session ? session->stripe_grid() : StripeGrid{bytes, 0};
+      const auto group = std::max<uint64_t>(1, step / bytes);
+      boundary = grid.offset((grid.index(F + c.at) / group + 1) * group);
+    }
+    const uint64_t end = std::min(part.bytes, boundary - F);
     const uint64_t n = end - c.at, off = F + c.at;
     char* out = c.dst + c.done;
     if (subread && (!f.direct() || (off % al == 0 && n % al == 0 && uintptr_t(out) % al == 0))) {

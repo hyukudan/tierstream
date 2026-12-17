@@ -18,6 +18,7 @@
 #include <random>
 #include <string>
 #include <thread>
+#include <memory>
 #include <vector>
 
 #include "check.hpp"
@@ -470,10 +471,26 @@ TEST(dg_cuda_load_serial_pipeline) {
     buffers("DG_LOAD_BUFFERS", "2"), bytes("DG_LOAD_BUFFER_MIB", "1");
   std::vector<int32_t> old_table;
   std::vector<std::vector<char>> old_parts;
-  for (int mode = 0; mode < 2; ++mode) {
+  uint64_t tight_cap = 0;
+  for (int mode = 0; mode < 3; ++mode) {
     serial.set(mode ? "0" : "1");
-    Rig r(mode ? "load-pipeline" : "load-serial", 16, 4, 8, 10000, true, {}, nullptr, true);
+    // Measure permanent charges in serial mode and leave exactly two units
+    // of extra room on the final pass, well below the requested 2 MiB.
+    const uint64_t room = mode == 2 ? tight_cap : 0;
+    ss_budget_ledger* raw = nullptr;
+    CHECK_OK(ss_budget_ledger_create(0, room, &raw));
+    std::unique_ptr<ss_budget_ledger, decltype(&ss_budget_ledger_free)> ledger(raw, ss_budget_ledger_free);
+    Rig r(mode ? "load-pipeline" : "load-serial", 16, 4, 8, 10000, true,
+          [&](ss_options& o) { o.budget = ledger.get(); }, nullptr, true);
     if (!r.c) return;
+    ss_budget_stats stats{};
+    stats.struct_size = sizeof(stats);
+    CHECK_OK(ss_budget_ledger_stats(raw, &stats));
+    if (!mode) tight_cap = stats.host_peak + 2 * r.m.unit();
+    if (room) {
+      CHECK_EQ(stats.host_peak, room);
+      CHECK_EQ(stats.refusals, 0u);
+    }
     std::vector<int32_t> table(size_t(r.m.G*r.m.U));
     CU(cudaMemcpy(table.data(), r.v.slot_of, table.size()*sizeof(int32_t), cudaMemcpyDeviceToHost));
     std::vector<std::vector<char>> parts;

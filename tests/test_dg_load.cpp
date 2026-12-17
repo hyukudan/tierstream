@@ -91,7 +91,7 @@ void exercise(bool direct, uint32_t readers, size_t count, bool alternating = fa
     for (size_t i=size_t(capacity)+123;i<b.size();++i) CHECK_EQ(b[i],char(0x6d));
   }
   if (alternating && !direct) { CHECK_EQ(batches,12u); CHECK_EQ(min_batch,4u); }
-  if (all_resident) CHECK_EQ(stats.bounce_bytes,0ull);
+  CHECK_EQ(stats.bounce_bytes,0ull);
   CHECK_EQ(stats.payload_bytes,uint64_t(f.units.size())*f.model.unit());
   CHECK(stats.read_bytes>=stats.payload_bytes);
   CHECK(stats.read_seconds>0);
@@ -109,7 +109,11 @@ TEST(dg_load_host_never_claims_ring) {
   const auto stats=ss::dg_load_pipeline(f.d,f.units,{storage.data()},storage.size(),8,true,true,
       [](size_t){CHECK(false);},[](size_t,const std::vector<ss::DgLoadCopy>&){CHECK(false);});
   CHECK_EQ(stats.payload_bytes,uint64_t(f.units.size())*f.model.unit());
+  CHECK_EQ(stats.bounce_bytes,0ull);
   for(char c:storage) CHECK_EQ(c,char(0x42));
+  const auto serial = ss::dg_load_pipeline(f.d,f.units,{},0,1,true,true,{},{});
+  CHECK_EQ(serial.payload_bytes,stats.payload_bytes);
+  CHECK_EQ(serial.bounce_bytes,0ull);
 }
 TEST(dg_load_covering_reads_in_host_home) {
   Fixture f(false,false,true);
@@ -216,8 +220,14 @@ TEST(dg_load_admission_and_options) {
   CHECK(small.residents==old.residents);
   CHECK_EQ(small.blocks,old.blocks);
   bytes.set("1");
-  try{(void)ss::dg_layout(f.d,p,o); CHECK(false);}
-  catch(const ss::Error& e){CHECK_EQ(int(e.status()),int(SS_E_CAPACITY));}
+  const auto full = p.budget.host_pinned_bytes;
+  for (uint32_t slots = 0; slots <= 4; ++slots) {
+    p.budget.host_pinned_bytes = full - (4-slots)*f.model.unit();
+    const auto fit = ss::dg_layout(f.d,p,o);
+    CHECK_EQ(fit.load_serial, slots == 0);
+    CHECK_EQ(fit.load_buffers, slots);
+    CHECK(fit.load_buffers * fit.load_buffer_bytes <= slots * f.model.unit());
+  }
   bytes.set(nullptr);
   for (const char* bad : {"0"," 4","+4","-4","4x"}) {  // digits only, no sign or leading whitespace
     readers.set(bad);

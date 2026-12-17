@@ -1946,6 +1946,18 @@ class DeviceDgCtx final : public DgCtx {
                                  : "cudaHostAlloc (blocks)");
       return p;
     };
+    // The shared RAM ledger may have less room than this context's own budget.
+    // Permanent blocks are charged above. Reserve the later table and diagnostics too.
+    if (o_.budget && !x_.load_serial) {
+      const auto stats = ledger_stats(o_.budget);
+      const uint64_t cap = stats.kind[SS_BUDGET_PINNED].cap;
+      const uint64_t later = dg_table_and_diag_bytes(x_, o_.dg_diag != 0);
+      if (cap) {
+        const uint64_t room = cap - std::min(cap, stats.host_current);
+        dg_fit_load_ring(x_, room - std::min(room, later), x_.load_buffer_bytes);
+        if (x_.load_serial) std::fprintf(stderr, "dg_load mode=serial reason=ledger_headroom\n");
+      }
+    }
     auto pin_ring = [&] {
       const auto ring_start = Clock::now();
       if (!x_.load_serial)
@@ -2145,6 +2157,7 @@ class DeviceDgCtx final : public DgCtx {
 #else
     uint64_t pipeline_h2d_bytes = 0;
     if (x_.load_serial) {
+      std::vector<DgLoadUnit> warm;
       for (uint32_t g = 0; g < G; ++g) {
         const int L = x_.gated[g];
         for (uint32_t u = 0; u < core_->units(g); ++u) {
@@ -2158,9 +2171,16 @@ class DeviceDgCtx final : public DgCtx {
               load.h2d_bytes += x_.part_bytes[p];
             }
           } else if (core_->block_of(k) >= 0) {  // (a file home is read when it is fetched)
-            read_checked(L, int(u), blocks_[size_t(core_->block_of(k))], &load);
+            warm.push_back({L, int(u), -1, blocks_[size_t(core_->block_of(k))]});
           }
         }
+      }
+      if (!warm.empty()) {
+        const auto host = dg_load_pipeline(d_, warm, {}, 0, 1, o_.direct_io != 0, o_.verify_hash != 0,
+                                           {}, {}, &files_);
+        load.read_bytes += host.read_bytes;
+        load.read_calls += host.read_calls;
+        load.hash_seconds += host.hash_seconds;
       }
       load.payload_bytes = uint64_t(x_.keys - core_->file_units()) * x_.unit_bytes;
       load.read_seconds = std::chrono::duration<double>(Clock::now()-fill_start).count();

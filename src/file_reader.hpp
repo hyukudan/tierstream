@@ -15,6 +15,8 @@ class File {
   // direct = true asks for unbuffered IO; if the filesystem refuses (tmpfs, network shares), the file is opened
   // buffered and direct() reports false. Opened through a BoundDir (raw_file.hpp) held for the object's lifetime.
   File(const std::string& path, bool direct);
+  // Exact reads into unaligned destinations must still use the original file.
+  static std::unique_ptr<File> buffered_view(const std::string& path, const FileIdentity& expected);
   ~File();
   File(const File&) = delete;
   File& operator=(const File&) = delete;

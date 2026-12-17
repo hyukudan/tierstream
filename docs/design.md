@@ -815,6 +815,32 @@ lookup tables (Engram) unbuffered (study §6.5).
   manifest switch. A ranges file names byte ranges with a policy: `all` (every chunk on the stripe) or `interleave`
   (odd chunks on the stripe, so that whole-layer streams and random record reads split about evenly over two
   drives; a single small unit usually lies in one chunk). `verify`, `gc` and `show` maintain stripes.
+- **Weighted expert stripes.** For a headerless, layer-major primary of contiguous experts, use
+  `ts-stripe make PRIMARY RANGES.json OUT_DIR` once per secondary with the following ranges format.
+  This example uses 40 layers of 384 experts and drive order C, E, D.
+
+  ```json
+  {
+    "schema": "tierstream/stripe-ranges-v2",
+    "primary": "experts.bin",
+    "size": 288840744960,
+    "expert_bytes": 18804736,
+    "experts_per_layer": 384,
+    "weights": [2, 3, 3],
+    "drive": 1,
+    "exclude_drive": 2,
+    "exclude_drives_on_layers": [0, 1, 13, 14]
+  }
+  ```
+
+  Keep the complete primary on C (index 0). Set `drive` to 1 for E and 2 for D with otherwise identical
+  ranges. Pass both output directories in `weight_dirs`. The optional exclusion list uses zero-based layers
+  and defaults to excluding the last secondary when `exclude_drive` is omitted. Each expert starts a new
+  eight-chunk schedule. The example places two chunks on C, three on E and three on D, changing to three
+  on C and five on E for guarded layers. Chunk sizes round up to 4 KiB and the last chunk ends at the
+  expert boundary. Only secondary storage pads that chunk. The `tierstream/stripe-v2` manifests encode
+  the resulting runs and expert stride. Reads use these placements at every request size and fall back to
+  the primary on failure. Uniform v1 stripes retain adaptive routing.
 - **Session.** The registry lookup key is (canonical primary, directories, direct flag). Reuse requires matching
   `drive_readers` (1..32, default 4), unchanged file identities and manifests, matching caller digest when supplied,
   and verification at least as strict as requested. A directory with no manifest stays reusable while it stays absent.
@@ -982,7 +1008,7 @@ saturating; no device call) is the one implementation every engine uses for it:
   the plan has a file tier (planned without them, then again with them; a lower host ceiling keeps the file tier);
   the minimum charges those of the smallest placement. `ss_budget_out.lib_host_bytes` (and its parts `lib_*`) is what
   the open needs in `ss_budget.host_pinned_bytes` beyond the plan's blocks and pinned components; the open's startup
-  ring (`DG_LOAD_BUFFERS` x at least one unit, temporary) comes out of what is left. Unset (0, the default) changes
+  ring comes out of the remaining headroom. Unset (0, the default) changes
   nothing: the plans of before bit for bit.
 - **Uncapped = today.** With both caps 0 the outputs (counts per tier, inclusive, spare blocks, staging, room, the
   host need and the pinned peak) are those of DeepSeek's `rtx::tier_plan`; `tests/test_budget.cpp` carries that
@@ -1194,6 +1220,10 @@ carry across token boundaries and background submissions are bounded to limit co
 outputs are bitwise identical. See [results and conditions](../README.md#status).
 
 The pipelined startup loader is merged and on by default; `DG_LOAD_SERIAL=1` restores serial loading.
+The loader treats `DG_LOAD_BUFFERS` and `DG_LOAD_BUFFER_MIB` as targets. It reduces batch size and then
+buffer count to fit both the context and shared ledger, using serial loading only below one aligned slot
+unless explicitly requested. Warm reads land in their permanent blocks and consume no ring slots.
+Unaligned spans that cannot fit a covering read use an identity-checked buffered handle for the exact bytes.
 In pipeline mode the pinned blocks are allocated on a helper thread, chunk by chunk, while the loader already reads
 the device-resident units; a host unit is read once its chunk exists, and the helper is joined right after the loader
 (on by default; `DG_LOAD_OVERLAP_ALLOC=0` restores the serial allocation order). The `dg_load` lines report

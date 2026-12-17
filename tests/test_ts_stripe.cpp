@@ -1,5 +1,6 @@
 #define TS_STRIPE_TESTING
 #include "../tools/ts_stripe.cpp"
+#include "mfile.hpp"
 
 #include <functional>
 
@@ -359,6 +360,48 @@ void run_block_placement(const fs::path& root) {
   }
 }
 
+void run_weighted(const fs::path& root) {
+  constexpr uint64_t expert = 255 * 4096, total = 15 * expert;
+  const auto primary = root / "experts.bin", ranges = root / "experts.json";
+  std::string bytes(total, 0);
+  for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = char((i / 4096 * 71 + i) % 251);
+  write_text(primary, bytes);
+  std::string dirs;
+  for (int drive : {1, 2}) {
+    const auto dir = root / std::to_string(drive);
+    write_text(ranges, R"({"schema":"tierstream/stripe-ranges-v2","primary":"experts.bin","size":)" +
+        std::to_string(total) + R"(,"expert_bytes":)" + std::to_string(expert) +
+        R"(,"experts_per_layer":1,"weights":[2,3,3],"exclude_drives_on_layers":[0,1,13,14],"drive":)" +
+        std::to_string(drive) + "}");
+    make_stripe(primary, ranges, dir, kMiB, false);
+    check(verify_stripe(dir, primary, true) == 0, "weighted verification");
+    if (!dirs.empty()) dirs += ";";
+    dirs += path_text(dir);
+  }
+  ts::MFile::Options options;
+  options.verify_mode = SS_MFILE_VERIFY_ALWAYS;
+  auto file = ts::MFile::open(path_text(primary), dirs, options);
+  check(file->multi() && file->reasons().empty(), "weighted session");
+  auto dst = buffer(total);
+  ss_mfile_counters prev{};
+  prev.struct_size = sizeof(prev);
+  file->counters(&prev);
+  for (uint64_t layer = 0; layer < 15; ++layer) {
+    check(file->pread(dst.get(), expert, layer * expert) == expert, "expert length");
+    check(!std::memcmp(dst.get(), bytes.data() + layer * expert, expert), "expert bytes");
+    ss_mfile_counters now{};
+    now.struct_size = sizeof(now);
+    file->counters(&now);
+    bool guard = layer < 2 || layer >= 13;
+    check(now.bytes[2] - prev.bytes[2] == (guard ? 0 : 3 * 32 * 4096), "Engram isolation");
+    check(now.bytes[1] - prev.bytes[1] == (guard ? 159 : 96) * 4096, "weighted secondary");
+    check(!now.fallback_bytes && !now.verify_fail, "unexpected fallback");
+    prev = now;
+  }
+  check(file->pread(dst.get(), total, 0) == total && !std::memcmp(dst.get(), bytes.data(), total),
+        "cross-expert read");
+}
+
 int main(int argc, char** argv) {
   fs::path root;
   try {
@@ -369,6 +412,7 @@ int main(int argc, char** argv) {
     check(fs::create_directory(root), "create unique fixture root");
     run(root, fs::absolute(path_of(argv[2])));
     run_block_placement(root);
+    run_weighted(root);
     fs::remove_all(root);
     std::puts("stripe tool tests passed");
     return 0;

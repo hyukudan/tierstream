@@ -91,6 +91,24 @@ uint64_t dg_mapped_bytes(uint32_t G) {
          2 * align64(uint64_t(kDgMaxParts) * 4);
 }
 
+uint64_t dg_table_and_diag_bytes(const DgLayout& x, bool diag) {
+  return uint64_t(x.keys ? x.keys : 1) * 4 +
+         (diag ? uint64_t(x.gated.size()) * 4 * sizeof(unsigned long long) : 0);
+}
+
+void dg_fit_load_ring(DgLayout& x, uint64_t available, uint64_t target) {
+  // Shrink batches first, then reader credits. Serial reuses the billed reset spare.
+  const uint64_t slot = x.host_stride;
+  x.load_buffers = uint32_t(std::min<uint64_t>(x.load_buffers, available / slot));
+  if (!x.load_buffers) {
+    x.load_serial = true;
+    x.load_overlap_alloc = false;
+    x.load_buffer_bytes = 0;
+    return;
+  }
+  x.load_buffer_bytes = std::min(std::max(target, slot), available / x.load_buffers / 4096 * 4096);
+}
+
 DgHostBytes dg_host_bytes(uint32_t gated, uint64_t unit_bytes, uint64_t part_max, uint64_t max_align,
                           uint64_t staging_request, uint32_t disk_queue, uint32_t disk_staging,
                           uint32_t landing_blocks) {
@@ -412,7 +430,10 @@ DgLayout dg_layout(const Desc& d, const Plan& p, const ss_options& o) {
   x.pf_legacy = env_flag("DG_PF_LEGACY", true);  // the previous admission until measured
   x.staging_bytes = hb.staging;
   x.mapped_bytes = hb.mapped;
-  const uint64_t host_extra = hb.total();
+  // The planner includes pageable bounce space in the host envelope. Also
+  // enforce the pinned ceiling when table/diagnostic pins exceed that space.
+  const uint64_t late_pins = uma ? 0 : dg_table_and_diag_bytes(x, o.dg_diag != 0);
+  const uint64_t host_extra = add_ck(hb.total() - bounce_total, std::max(bounce_total, late_pins), "host buffers");
   if (uma) {
     if (add_ck(add_ck(other, x.need, "the UMA arena"), host_extra, "the UMA total") > limit)
       refuse(SS_E_CAPACITY, "the arena and reader buffers exceed the shared UMA budget");
@@ -442,14 +463,8 @@ DgLayout dg_layout(const Desc& d, const Plan& p, const ss_options& o) {
     x.load_buffers = option("DG_LOAD_BUFFERS", 4, 16);
     const uint64_t target = uint64_t(option("DG_LOAD_BUFFER_MIB", 64, 256)) << 20;
     const uint64_t available = b.host_pinned_bytes - p.pinned - host_extra;
-    // Defaults shrink to the admitted host headroom (small fixtures need only KiB).
-    // Explicit sizes are exact and fail admission rather than silently shrinking.
-    x.load_buffer_bytes = std::getenv("DG_LOAD_BUFFER_MIB") ? target :
-        std::min(std::max(target, x.unit_bytes), available / x.load_buffers / 4096 * 4096);
-    require(x.load_buffer_bytes >= x.unit_bytes &&
-            x.load_buffer_bytes <= available / x.load_buffers, SS_E_CAPACITY,
-            "device-gated: startup ring exceeds the host budget (reduce DG_LOAD_BUFFERS or DG_LOAD_BUFFER_MIB)");
-    x.load_overlap_alloc = env_flag("DG_LOAD_OVERLAP_ALLOC", true);
+    dg_fit_load_ring(x, available, target);
+    if (!x.load_serial) x.load_overlap_alloc = env_flag("DG_LOAD_OVERLAP_ALLOC", true);
   }
   return x;
 }

@@ -36,7 +36,8 @@ class MFile {
   ~MFile();
 
   uint64_t size() const;
-  uint64_t chunk_bytes() const;  // the stripe chunk grid (a read crossing it is planned as two pieces)
+  StripeGrid stripe_grid() const;
+  uint64_t chunk_bytes() const;  // maximum extent size
   bool multi() const;
   bool direct() const;
   // Aligned contract: offset, n and dst multiples of kAlign; a read may extend past EOF to the aligned end.

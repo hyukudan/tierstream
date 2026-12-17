@@ -253,6 +253,7 @@ struct MFile::Impl {
     size_t flight = SIZE_MAX;  // its entry in the call's Flight (SIZE_MAX: not reserved)
   };
   Options options;
+  StripeGrid grid{uint64_t(16) << 20, 0};
   uint64_t size = 0, chunk = uint64_t(16) << 20;
   std::string primary, bound_digest, report;
   std::vector<std::unique_ptr<Loc>> locs;
@@ -327,7 +328,7 @@ struct MFile::Impl {
   }
 
   void failure(const Piece& p) {
-    for (uint64_t c = p.logical / chunk; c <= (p.logical + p.bytes - 1) / chunk; ++c) demote_chunk(c);
+    for (uint64_t c = grid.index(p.logical); c <= grid.index(p.logical + p.bytes - 1); ++c) demote_chunk(c);
     if (locs[p.loc]->errors.fetch_add(1) + 1 >= 3) locs[p.loc]->enabled.store(false);
   }
 
@@ -353,14 +354,17 @@ struct MFile::Impl {
 
   bool use_secondary(const Piece& p) const {
     if (!locs[p.loc]->enabled.load()) return false;
-    for (uint64_t c = p.logical / chunk; c <= (p.logical + p.bytes - 1) / chunk; ++c)
+    for (uint64_t c = grid.index(p.logical); c <= grid.index(p.logical + p.bytes - 1); ++c)
       if (!states[c].load()) return false;
     return true;
   }
 
   // A piece never crosses a chunk boundary (plan); it covers its whole chunk when it starts at the chunk and reaches
   // the chunk's logical end.
-  bool whole_chunk(const Piece& p) const { return p.logical % chunk == 0 && p.bytes >= std::min(chunk, size - p.logical); }
+  bool whole_chunk(const Piece& p) const {
+    const auto c = grid.index(p.logical);
+    return p.logical == grid.offset(c) && p.bytes >= grid.length(c, size);
+  }
   // The inline re-check of whole-chunk reads runs with VERIFY_ALWAYS (and in tests, OFF): CACHED serves chunks the
   // open-time verification of this data-file version passed, under the platform writer contract, without read-path hashing.
   bool recheck(const Piece& p) const { return options.verify_mode != SS_MFILE_VERIFY_CACHED && whole_chunk(p); }
@@ -372,7 +376,7 @@ struct MFile::Impl {
       failure(p);
       return false;
     }
-    uint64_t c = p.logical / chunk;
+    uint64_t c = grid.index(p.logical);
     if (recheck(p) && digest != locs[p.loc]->manifest.hashes[chunk_slot[size_t(c)]]) {
       verify_fail.fetch_add(1);
       failure(p);
@@ -442,16 +446,17 @@ struct MFile::Impl {
     uint64_t stop = off + (existing + kAlign - 1) / kAlign * kAlign;
     char* p = static_cast<char*>(dst);
     for (uint64_t at = off; at < stop;) {
-      uint64_t c = at / chunk, bytes = std::min(stop - at, chunk - at % chunk);
-      size_t loc = (allow_stripe || prefer_stripe.load()) && !chunk_loc.empty() && states[c].load() &&
+      const uint64_t c = grid.index(at);
+      const uint64_t bytes = std::min(stop, grid.offset(c + 1)) - at;
+      size_t loc = (grid.expert_bytes || allow_stripe || prefer_stripe.load()) && !chunk_loc.empty() && states[c].load() &&
                            locs[chunk_loc[size_t(c)]]->enabled.load()
                        ? chunk_loc[size_t(c)] : 0;
-      if (loc && share && !prefer_stripe.load()) {
+      if (!grid.expert_bytes && loc && share && !prefer_stripe.load()) {
         double s0 = (*share)[0], s1 = (*share)[loc];
         if (s1 <= 0 || (s0 > 0 && double(given[0] + bytes) / s0 <= double(given[loc] + bytes) / s1)) loc = 0;
       }
       given[loc] += bytes;
-      uint64_t phys = loc ? uint64_t(chunk_slot[size_t(c)]) * chunk + at % chunk : at;
+      uint64_t phys = loc ? uint64_t(chunk_slot[size_t(c)]) * chunk + (at - grid.offset(c)) : at;
       // one piece per chunk: a whole-chunk read stays recognisable for the re-check, and demotion stays per chunk
       out.push_back(Piece{loc, at, phys, bytes, p + (at - off)});
       at += bytes;
@@ -611,6 +616,7 @@ struct MFile::Impl {
   // location's in-flight bytes per share are lower than the primary's; with nothing in flight the primary. Appends
   // the pieces (the caller reserves them); plan_mu must be held.
   uint64_t plan_balanced(void* dst, uint64_t n, uint64_t off, std::vector<Piece>& out, const Route& r) {
+    if (grid.expert_bytes) return plan(dst, n, off, out, true);
     std::vector<Piece> pieces;
     uint64_t got = plan(dst, n, off, pieces, true);
     size_t loc = pieces.empty() ? 0 : pieces.front().loc;
@@ -759,7 +765,7 @@ struct MFile::Impl {
           for (;;) {
             uint64_t slot = next.fetch_add(1);
             if (slot >= loc.manifest.slots()) break;
-            uint64_t bytes = std::min(chunk, size - slot_chunk[size_t(slot)] * chunk);
+            uint64_t bytes = grid.length(slot_chunk[size_t(slot)], size);
             try {
               uint64_t got = loc.file->read(buffer.p, chunk, slot * chunk);
               if (got != chunk) { read_errors.fetch_add(1); continue; }
@@ -906,7 +912,8 @@ std::shared_ptr<MFile> MFile::open(const std::string& primary, const std::string
               SS_E_DESC, "primary basename or size mismatch");
       if (f.bound_digest.empty()) f.bound_digest = file_sha256_cached(*f.locs[0]->file);
       require(m.primary_sha256 == f.bound_digest, SS_E_DESC, "primary SHA-256 mismatch");
-      require(!grid_set || f.chunk == m.chunk_bytes, SS_E_DESC, "secondary chunk grid mismatch");
+      require(!grid_set || (f.chunk == m.chunk_bytes && f.grid.expert_bytes == m.expert_bytes),
+              SS_E_DESC, "secondary chunk grid mismatch");
       if (grid_set) for (const auto& r : m.runs)
         for (uint64_t k = 0; k < r.count; ++k)
           require(f.chunk_loc[size_t(r.first_chunk + k)] == 0, SS_E_DESC, "chunk already claimed by an earlier directory");
@@ -922,7 +929,8 @@ std::shared_ptr<MFile> MFile::open(const std::string& primary, const std::string
       l.pool = drive_pool(l.id.volume, o.drive_readers);
       if (!grid_set) {
         f.chunk = m.chunk_bytes;
-        size_t count = size_t(f.size / f.chunk + uint64_t(f.size % f.chunk != 0));
+        f.grid = m.grid();
+        size_t count = size_t(f.grid.count(f.size));
         f.chunk_loc.assign(count, 0);
         f.chunk_slot.assign(count, 0);
         f.states = std::make_unique<std::atomic<uint8_t>[]>(count);
@@ -974,6 +982,7 @@ std::shared_ptr<MFile> MFile::open(const std::string& primary, const std::string
 }
 
 uint64_t MFile::size() const { return impl_->size; }
+StripeGrid MFile::stripe_grid() const { return impl_->grid; }
 uint64_t MFile::chunk_bytes() const { return impl_->chunk; }
 bool MFile::direct() const { return impl_->locs[0]->file->direct(); }
 int MFile::locations() const { return int(impl_->locs.size()); }

@@ -112,6 +112,12 @@ bool ring_read(uint64_t device, int fd, void* dst, uint64_t n, uint64_t offset) 
 
 namespace ts {
 
+std::unique_ptr<File> File::buffered_view(const std::string& path, const FileIdentity& expected) {
+  auto view = std::make_unique<File>(path, false);
+  check_identity(view->identity(), expected, "buffered view of " + path);
+  return view;
+}
+
 #if defined(_WIN32)
 
 namespace {

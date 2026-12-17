@@ -12,8 +12,28 @@ struct StripeRun {
   uint64_t first_chunk = 0, count = 0, first_slot = 0;
 };
 
+// v1 uses a uniform grid. v2 restarts the grid every eight chunks, with
+// a possibly shorter final extent. Secondary slots are always full-sized.
+struct StripeGrid {
+  uint64_t chunk_bytes = 0, expert_bytes = 0;
+  uint64_t index(uint64_t off) const {
+    return expert_bytes ? off / expert_bytes * 8 + off % expert_bytes / chunk_bytes : off / chunk_bytes;
+  }
+  uint64_t offset(uint64_t c) const {
+    return expert_bytes ? c / 8 * expert_bytes + c % 8 * chunk_bytes : c * chunk_bytes;
+  }
+  uint64_t count(uint64_t size) const { return size ? index(size - 1) + 1 : 0; }
+  uint64_t length(uint64_t c, uint64_t size) const {
+    const auto end = offset(c + 1);
+    return (end < size ? end : size) - offset(c);
+  }
+};
+
+StripeGrid expert_grid(uint64_t bytes, uint64_t size);
+
 struct StripeManifest {
-  uint64_t chunk_bytes = 0;
+  uint64_t chunk_bytes = 0, expert_bytes = 0;
+  StripeGrid grid() const { return {chunk_bytes, expert_bytes}; }
   std::string primary_basename;
   uint64_t primary_size = 0;
   std::string primary_sha256;  // 64 lowercase hex digits

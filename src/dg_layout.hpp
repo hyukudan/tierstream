@@ -87,6 +87,10 @@ struct DgHostBytes {
   uint64_t bounce_total() const { return bounce * bounce_readers; }  // (checked by dg_host_bytes)
   uint64_t total() const { return mapped + bounce_total() + staging + disk_staging + landing; }
 };
+// Clamp requested startup buffers to whole slots within the remaining host bytes.
+void dg_fit_load_ring(DgLayout& x, uint64_t available, uint64_t target);
+uint64_t dg_table_and_diag_bytes(const DgLayout& x, bool diag);
+
 // gated = G; unit_bytes = one unit; part_max = its largest part; max_align = the largest source alignment (4096 at
 // least); staging_request = ss_options.staging_bytes (0 = 16 MiB, at most 16 MiB); disk_queue / disk_staging = file
 // reads in flight and staging buffers, resolved (0 without the disk tier); landing_blocks = the landing blocks

@@ -53,10 +53,13 @@ std::string name_key(std::string s) {
 }
 
 uint64_t header(const Json& j) {
-  check(j.is_object() && j.obj.size() == 7, "expected schema, chunk_bytes, primary, data, runs, hashes, digest");
-  check(json_str(field(j, "schema"), "schema") == "tierstream/stripe-v1", "unsupported schema");
+  const auto schema = json_str(field(j, "schema"), "schema");
+  const bool weighted = schema == "tierstream/stripe-v2";
+  check(weighted || schema == "tierstream/stripe-v1", "unsupported schema");
+  check(j.is_object() && j.obj.size() == (weighted ? 8u : 7u), "invalid manifest fields");
   uint64_t c = number(field(j, "chunk_bytes"), "chunk_bytes");
-  check(c >= (uint64_t(1) << 20) && c <= (uint64_t(256) << 20) && !(c & (c - 1)), "invalid chunk_bytes");
+  if (!weighted)
+    check(c >= (uint64_t(1) << 20) && c <= (uint64_t(256) << 20) && !(c & (c - 1)), "invalid chunk_bytes");
   const Json& p = field(j, "primary");
   const Json& d = field(j, "data");
   check(p.is_object() && p.obj.size() == 3 && d.is_object() && d.obj.size() == 2, "invalid primary or data object");
@@ -66,7 +69,12 @@ uint64_t header(const Json& j) {
   hex(field(p, "sha256"), 64, "primary.sha256");
   uint64_t size = number(field(p, "size"), "primary.size");
   check(size <= kStripeMaxPrimary, "primary size exceeds limit");
-  uint64_t chunks = size / c + uint64_t(size % c != 0);
+  StripeGrid grid{c, 0};
+  if (weighted) {
+    grid = expert_grid(number(field(j, "expert_bytes"), "expert_bytes"), size);
+    check(c == grid.chunk_bytes, "invalid expert chunk_bytes");
+  }
+  uint64_t chunks = grid.count(size);
   check(chunks <= kStripeMaxChunks, "chunk count exceeds limit");
   number(field(d, "size"), "data.size");
   hex(field(j, "digest"), 16, "digest");
@@ -181,6 +189,14 @@ void preflight(const std::string& text) {
 
 }  // namespace
 
+StripeGrid expert_grid(uint64_t bytes, uint64_t size) {
+  check(bytes && bytes <= (1ull << 31) && bytes % 4096 == 0 && size && size % bytes == 0,
+        "expected whole, sector-aligned experts");
+  const uint64_t chunk = (bytes + 32767) / 32768 * 4096;
+  check(bytes > 7 * chunk, "expert too small for eight aligned chunks");
+  return {chunk, bytes};
+}
+
 void stripe_data_name_validate(const std::string& primary_basename, const std::string& data_name) {
   check(basename(primary_basename) && basename(data_name) && data_name.find("..") == std::string::npos &&
         name_key(primary_basename) != name_key(data_name), "data and primary must be distinct bare names");
@@ -191,6 +207,7 @@ StripeManifest stripe_manifest_parse(const std::string& text) {
   Json j = json_parse(text);
   uint64_t chunks = header(j);
   StripeManifest m;
+  if (j.find("expert_bytes")) m.expert_bytes = number(field(j, "expert_bytes"), "expert_bytes");
   m.chunk_bytes = number(field(j, "chunk_bytes"), "chunk_bytes");
   const Json& p = field(j, "primary");
   m.primary_basename = json_str(field(p, "basename"), "primary.basename");
@@ -230,7 +247,8 @@ std::string stripe_manifest_write(const StripeManifest& m) {
   check(m.runs.size() <= kStripeMaxRuns && m.hashes.size() <= kStripeMaxChunks, "array limits exceeded");
   check(m.primary_size <= kStripeMaxPrimary, "primary size exceeds limit");
   Json j = Json::object();
-  j["schema"] = Json::string("tierstream/stripe-v1");
+  j["schema"] = Json::string(m.expert_bytes ? "tierstream/stripe-v2" : "tierstream/stripe-v1");
+  if (m.expert_bytes) j["expert_bytes"] = Json::number(m.expert_bytes);
   j["chunk_bytes"] = Json::number(m.chunk_bytes);
   j["primary"]["basename"] = Json::string(m.primary_basename);
   j["primary"]["size"] = Json::number(m.primary_size);
