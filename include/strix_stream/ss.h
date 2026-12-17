@@ -360,7 +360,8 @@ typedef struct ss_options {
    * hash-checked) instead of the least recently homed pinned unit being dropped to its file for its block; with a free
    * block the victim is written back as before. Boundary victims, ss_dg_make_resident's and ss_dg_round's alike; kept
    * and held units are never victims. 0 (default) = as before. No effect without dg_disk_tier. Also settable between
-   * tokens (ss_dg_set_clean_evict). */
+   * tokens (ss_dg_set_clean_evict). Open mode 2 keeps warm source blocks on admission and drops
+   * unbacked victims to file even with spare blocks. Explicit host promotions remain separate. */
   uint32_t dg_clean_evict;
   uint32_t reserved7;  /* explicit padding (never read) */
   /* appended, unused prefetches reverted (SS_DG_PF_REVERT below): 1 = at every boundary a unit that arrived by a
@@ -1766,6 +1767,7 @@ SS_API void ss_pack_writer_abort(ss_pack_writer* w);
  * (the state rules of ss_dg_set_sched; refused inside a token with SS_E_INVALID): on = 0 or 1, from the next victim
  * on; ss_dg_reset_open restores the open's setting. Placement only: the same bytes. */
 #define SS_DG_CLEAN_EVICT 1
+#define SS_DG_FILE_BACKED_EVICT 2
 SS_API ss_status ss_dg_set_clean_evict(ss_ctx* c, uint32_t on);
 /* ss_dg_stats.mkres_file_reads / mkres_file_bytes / mkres_read_ns / mkres_h2d_bytes / mkres_wb_bytes exist; the file
  * reads of ss_dg_make_resident run up to dg_disk_queue in flight (the finished ones end first, in any order) */

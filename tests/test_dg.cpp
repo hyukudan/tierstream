@@ -6024,6 +6024,23 @@ TEST(dg_clean_evict_boundary) {
 
 // With a free block for every victim the setting changes nothing: the same placement, counters, bytes and device work,
 // token by token, as without it (the spare blocks cover every non-device unit).
+TEST(dg_file_backed_with_free_blocks) {
+  const auto disk = disk_flags(72, 24, 28);
+  ResRig r({24, 24, 24}, 24, 4, 48, false, &disk, 4, 1, 0u,
+           [](DgConfig& c) { c.clean_evict = c.file_backed = true; });
+  for (int tok = 0; tok < 20; ++tok) r.token(r.routes(3), all_run(3), {});
+  CHECK_EQ(r.core->stats().wb_issued_bytes, 0u);
+  CHECK(r.core->stats().clean_drops > 0);
+  CHECK(r.core->stats().inclusive_kept > 0);
+  for (uint32_t g = 0; g < 3; ++g) {
+    std::vector<uint32_t> ids;
+    for (uint32_t u = 0; u < 22; ++u) ids.push_back(u);
+    r.core->make_resident(g, ids, {});
+    r.core->check();
+  }
+  CHECK_EQ(r.core->stats().mkres_wb_bytes, 0u);
+}
+
 TEST(dg_clean_evict_free_blocks_unchanged) {
   const auto disk = disk_flags(72, 24, 28);
   for (uint64_t seed = 1; seed <= 4; ++seed) {

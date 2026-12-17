@@ -228,7 +228,7 @@ DgLayout dg_layout(const Desc& d, const Plan& p, const ss_options& o) {
   if (o.dg_disk_queue > 64 && !queue_auto)
     refuse(SS_E_INVALID, "dg_disk_queue must be 0..64 or SS_DG_DISK_QUEUE_AUTO");
   if (o.dg_no_admit > 1) refuse(SS_E_INVALID, "dg_no_admit must be 0 or 1");
-  if (o.dg_clean_evict > 1) refuse(SS_E_INVALID, "dg_clean_evict must be 0 or 1");
+  if (o.dg_clean_evict > 2) refuse(SS_E_INVALID, "dg_clean_evict must be 0, 1 or 2");
   if (o.dg_bank_keep > 2) refuse(SS_E_INVALID, "dg_bank_keep must be 0, 1 or 2");
   if (o.dg_disk_queue_adapt > 1) refuse(SS_E_INVALID, "dg_disk_queue_adapt must be 0 or 1");
   if (o.dg_disk_queue_adapt && (!o.dg_disk_tier || !queue_auto))

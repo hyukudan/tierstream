@@ -195,6 +195,14 @@ std::vector<uint32_t> DgCore::host_order() const {
   return out;
 }
 
+// A warm source remains owned by this key until eviction. No new block
+// is allocated, and the block is never available to a concurrent transfer.
+void DgCore::retain_home(Entry& x) {
+  x.backed = true;
+  ++backed_;
+  ++st_.inclusive_kept;
+}
+
 // A key that leaves the device / a bank without a write-back: its block (it held one: a clean copy or a bank home)
 // is its home again, else its file (three-tier). Its slot and entry are the caller's.
 void DgCore::to_lower(uint32_t k, bool cold) {
@@ -700,7 +708,7 @@ bool DgCore::evict_other_layer(uint32_t g) {
   }
   if (v == kNone) return false;
   Entry& x = e_[v];
-  if (!x.backed && free_blocks_.empty()) {
+  if (!x.backed && !c_.file_backed && free_blocks_.empty()) {
     // The token's demand copies so far land (kDem synced): their source blocks are free now, as the boundary's
     // admission would free them (a demand unit copied from a block only; a prefetch keeps its admission bookkeeping
     // for the boundary; a unit read from its file holds no block and stays Coming until the boundary). The inclusive
@@ -726,7 +734,7 @@ bool DgCore::evict_other_layer(uint32_t g) {
   const int32_t slot = x.slot;
   if (x.backed) {
     ++st_.inclusive_drops;
-  } else if (free_blocks_.empty()) {
+  } else if (clean || free_blocks_.empty()) {
     ++st_.disk_discards;  // three-tier: to its file, no copy
     if (clean) count_clean();
   } else {
@@ -1764,10 +1772,8 @@ void DgCore::end_token(const std::vector<uint32_t>& keep, uint32_t rows) {
       x.pf_done = nullptr;
     }
     if (x.block >= 0) {  // (a unit read from its file holds none)
-      if (backed_ < c_.inclusive) {  // inclusive share: the source block stays, a clean copy of the slot's bytes
-        x.backed = true;
-        ++backed_;
-        ++st_.inclusive_kept;
+      if (c_.file_backed || backed_ < c_.inclusive) {  // inclusive share: the source block stays, a clean copy of the slot's bytes
+        retain_home(x);
       } else {
         free_blocks_.push_back(x.block);
         x.block = -1;
@@ -2285,8 +2291,11 @@ uint32_t DgCore::seed(const std::vector<uint32_t>& keys) {
     free_slots_.pop_back();
     t_->h2d(DgTransport::kDem, slot, x.block);
     hunlink(k);
-    free_blocks_.push_back(x.block);
-    x.block = -1;
+    if (c_.file_backed) retain_home(x);
+    else {
+      free_blocks_.push_back(x.block);
+      x.block = -1;
+    }
     x.slot = slot;
     x.home = Home::Device;
     set_entry(k, slot);
@@ -2371,7 +2380,8 @@ DgCore::ResidentResult DgCore::make_resident(uint32_t g, const std::vector<uint3
         event_pool_.push_back(x.pf_done);
         x.pf_done = nullptr;
       }
-      if (x.block >= 0) {
+      if (x.block >= 0 && c_.file_backed) retain_home(x);
+      else if (x.block >= 0) {
         free_blocks_.push_back(x.block);
         x.block = -1;
       }
@@ -2548,8 +2558,11 @@ DgCore::ResidentResult DgCore::make_resident(uint32_t g, const std::vector<uint3
         transfer(k, slot, b);
         ++next;
         hunlink(k);
-        released.push_back(b);
         commit(k, slot);
+        if (c_.file_backed) {
+          x.block = b;
+          retain_home(x);
+        } else released.push_back(b);
         continue;
       }
       if (x.home == Home::Landed) {  // its landing block is the source, as a pinned block (drained: landed)
@@ -2771,8 +2784,11 @@ DgRoundOut DgCore::round(const DgRoundIn& in, const std::vector<uint32_t>& kept_
       return false;
     }
     hunlink(k);
-    free_blocks_.push_back(b);  // (kDem synced: the copy that read it landed)
-    x.block = -1;
+    if (c_.file_backed) retain_home(x);
+    else {
+      free_blocks_.push_back(b);  // kDem synced
+      x.block = -1;
+    }
     x.slot = slot;
     x.home = Home::Device;
     push_front(k);  // the most recent
@@ -2979,7 +2995,7 @@ bool DgCore::same_open_state(const DgCore& b) const {
     return std::tie(c.n_units, c.persistent_slots, c.bank_slots, c.blocks, c.spare_target, c.prefetch_reserve,
                     c.prefetch_reserve_auto, c.prefetch_per_layer, c.prefetch_per_token, c.wb_defer, c.wb_on_d2h,
                     c.wb_layer_bytes, c.wb_max_outstanding, c.disk_tier, c.disk_prefetch, c.home_blocks,
-                    c.disk_staging, c.inclusive, c.disk_queue, c.clean_evict, c.pf_revert, c.pf_strict,
+                    c.disk_staging, c.inclusive, c.disk_queue, c.clean_evict, c.file_backed, c.pf_revert, c.pf_strict,
                     c.pf_legacy, c.landing_blocks, c.landing_ttl, c.bank_keep);
   };
   auto wp = [](const DgWinpf& w) {
@@ -3411,7 +3427,7 @@ void DgCore::check() const {
   for (size_t i = 0; i < ev_used.size(); ++i)
     if (!ev_used[i]) broken("an event is lost");
   if (dev != on_device_ || listed != on_device_) broken("device count / recency list");
-  if (hosts != on_host_ || files != on_file_ || backed != backed_ || backed_ > c_.inclusive)
+  if (hosts != on_host_ || files != on_file_ || backed != backed_ || (!c_.file_backed && backed_ > c_.inclusive))
     broken("pinned / file / clean-copy counts");
   if (c_.disk_tier) {  // the pinned recency list: every Host key once, links consistent
     uint32_t n = 0, prev = kNone, front = 0, last_front = kNone;

@@ -522,17 +522,18 @@ TEST(dg_disk_queue_adapt_abi_cpu) {
          SS_E_UNSUPPORTED, "needs the CUDA backend");
 }
 
-// dg_clean_evict: 0 or 1 (no effect without dg_disk_tier: accepted there too), appended after dg_no_admit's padding;
+// dg_clean_evict: 0, 1 or 2 (no effect without dg_disk_tier: accepted there too), appended after dg_no_admit's padding;
 // an older struct (without it) reads 0; the runtime setter on no context.
 TEST(dg_clean_evict_abi_cpu) {
   DgModel m("open");
-  expect(try_open(m, [](B&, O& o, T&) { o.dg_clean_evict = 2; }), SS_E_INVALID, "dg_clean_evict must be 0 or 1");
+  expect(try_open(m, [](B&, O& o, T&) { o.dg_clean_evict = 3; }), SS_E_INVALID, "dg_clean_evict must be 0, 1 or 2");
   expect(try_open(m, [](B&, O& o, T&) { o.dg_clean_evict = 1; }), SS_E_UNSUPPORTED, "needs the CUDA backend");
   expect(try_open(m, [](B&, O& o, T&) {
            o.struct_size = uint32_t(offsetof(ss_options, dg_clean_evict));
            o.dg_clean_evict = 7;  // beyond an older caller's struct: never read
          }),
          SS_E_UNSUPPORTED, "needs the CUDA backend");
+  expect(try_open(m, [](B&, O& o, T&) { o.dg_clean_evict = 2; }), SS_E_UNSUPPORTED, "needs the CUDA backend");
   static_assert(offsetof(ss_options, dg_clean_evict) == offsetof(ss_options, reserved6) + 4, "appended");
   ss_options o;
   ss_options_defaults(&o);

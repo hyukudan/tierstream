@@ -1753,8 +1753,8 @@ class DeviceDgCtx final : public DgCtx {
     const auto start = Clock::now();
     auto elapsed = [&] { return std::chrono::duration<double>(Clock::now()-start).count(); };
     // Dense weights belong to the caller; entry is the expert-loader boundary.
-    std::fprintf(stderr, "dg_load dense_done=external expert_start_s=0 mode=%s\n",
-                 x_.load_serial ? "serial" : "pipeline");
+    std::fprintf(stderr, "dg_load dense_done=external expert_start_s=0 mode=%s wait_ms=%u clean_evict=%u queue=%u\n",
+                 x_.load_serial ? "serial" : "pipeline", o_.dg_wait_timeout_ms, o_.dg_clean_evict, x_.disk_queue);
     // Whole-device budgets (ss_options.budget): every allocation below is charged before it is made, so a cap refuses
     // the open naming it; the context's charges go back when it closes, the load ring's when the open ends.
 #ifndef TS_DG_HIP
@@ -2048,6 +2048,7 @@ class DeviceDgCtx final : public DgCtx {
     c.inclusive = x_.I;
     c.disk_queue = x_.disk_queue;
     c.no_admit = o_.dg_no_admit != 0;  // (dg_layout checked the banks)
+    c.file_backed = o_.dg_clean_evict == SS_DG_FILE_BACKED_EVICT && c.disk_tier;
     c.clean_evict = o_.dg_clean_evict != 0;  // (no effect without dg_disk_tier)
     c.bank_keep = o_.dg_bank_keep;  // (0..2, dg_layout; no effect without dg_disk_tier or with dg_no_admit)
     c.pf_revert = o_.dg_pf_revert_unused != 0;

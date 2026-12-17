@@ -183,6 +183,7 @@ struct DgConfig {
   // is free goes to its file (no copy: the file holds its bytes) instead of a pinned unit being dropped to its file to
   // free one; with a free block it is written back as before. Placement only (boundary, make_resident, rounds).
   bool clean_evict = false;
+  bool file_backed = false;  // retain warm homes and discard cold victims even with free blocks
   // dg_pf_revert_unused: at every boundary a prefetched unit its token did not use (not kept) goes back to its source
   // (its block, or its file) with no copy, as winpf's revert_unused does in a hinted window. Placement only.
   bool pf_revert = false;
@@ -738,11 +739,12 @@ class DgCore {
   void hpush_mid(uint32_t k);  // dg_bank_keep 2: after the first half of the pinned recency list (O(1): hmid_)
   void hbalance();              // the first half's boundary after a push or an unlink (moves by one key at most)
   void hunlink(uint32_t k);
+  void retain_home(Entry& x);
   void to_lower(uint32_t k, bool cold = false);  // cold: a pinned home goes to the recency tail (dropped first)
   // skip (make_resident): keys never dropped; count = false: not counted in disk_drops
   bool drop_host_lru(const std::vector<uint8_t>* skip = nullptr, bool count = true);
   // dg_clean_evict: a device victim without a free block goes to its file (three-tier), no pinned unit displaced
-  bool clean_now() const { return c_.clean_evict && c_.disk_tier && free_blocks_.empty(); }
+  bool clean_now() const { return c_.clean_evict && c_.disk_tier && (c_.file_backed || free_blocks_.empty()); }
   void count_clean() {
     ++st_.clean_drops;
     st_.clean_drop_bytes += unit_bytes_;
