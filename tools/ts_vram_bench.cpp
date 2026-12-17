@@ -52,7 +52,7 @@ constexpr uint64_t kAlign = 4096;
 const char* const kUsage =
     "usage: " TS_TOOL_NAME " --file PATH [--weight-dirs \"DIR;DIR\"] [--drive-readers 4] [--verify cached|always]\n"
     "         [--buffered] [--primary-sha256 HEX] [--open-timeout S]\n"
-    "         [--unit-bytes 16777216] [--units 64] [--pattern seq|random|ranges:FILE] [--span-offset B]\n"
+    "         [--unit-bytes 16777216] [--units 64] [--pattern seq|random|random-unit|ranges:FILE] [--span-offset B]\n"
     "         [--span-bytes B] [--seed 1] [--depth 4] [--batch] [--mode read|h2d|read+h2d] [--pinned] [--ring K]\n"
     "         [--device-uuid UUID] [--check N] [--json PATH]";
 
@@ -182,18 +182,20 @@ std::vector<Unit> make_units(const Args& a, uint64_t file_size) {
       u.bytes = std::min(a.unit_bytes, end - u.offset);
       units.push_back(u);
     }
-  } else if (a.pattern == "random") {
+  } else if (a.pattern == "random" || a.pattern == "random-unit") {
     if (span < a.unit_bytes) throw std::runtime_error("--pattern random: the span is smaller than one unit");
-    const uint64_t positions = (span - a.unit_bytes) / kAlign + 1;
+    const uint64_t stride = a.pattern == "random-unit" ? a.unit_bytes : kAlign;
+    if (a.span_offset % stride) usage_error("random-unit requires a unit-aligned span offset");
+    const uint64_t positions = (span - a.unit_bytes) / stride + 1;
     std::mt19937_64 rng(a.seed);
     for (uint64_t i = 0; i < count; ++i) {
       Unit u;
-      u.offset = a.span_offset + (rng() % positions) * kAlign;
+      u.offset = a.span_offset + (rng() % positions) * stride;
       u.bytes = a.unit_bytes;
       units.push_back(u);
     }
   } else {
-    usage_error("--pattern must be seq, random or ranges:FILE");
+    usage_error("--pattern must be seq, random, random-unit or ranges:FILE");
   }
   return units;
 }
@@ -685,10 +687,11 @@ int bench_main(int argc, char** argv) {
       loc_text += b;
     }
     std::printf("%s: mode=%s pattern=%s units=%zu unit_bytes=%llu depth=%u%s bytes=%llu wall_s=%.3f GBps=%.3f "
-                "host_p50_ms=%.2f host_p99_ms=%.2f",
+                "ms_per_unit=%.3f host_p50_ms=%.2f host_p99_ms=%.2f",
                 TS_TOOL_NAME, a.mode.c_str(), a.pattern.c_str(), units.size(),
                 static_cast<unsigned long long>(a.unit_bytes), a.depth, a.batch ? " batch" : "",
-                static_cast<unsigned long long>(r.bytes), r.wall_s, gbps, percentile(r.host_ms, 0.5),
+                static_cast<unsigned long long>(r.bytes), r.wall_s, gbps, 1000 * r.wall_s / units.size(),
+                percentile(r.host_ms, 0.5),
                 percentile(r.host_ms, 0.99));
     if (dev)
       std::printf(" dev_p50_ms=%.2f dev_p99_ms=%.2f", percentile(r.device_ms, 0.5), percentile(r.device_ms, 0.99));
@@ -723,6 +726,7 @@ int bench_main(int argc, char** argv) {
       j["bytes"] = ts::Json::number(r.bytes);
       j["wall_s"] = ts::Json::number(r.wall_s);
       j["gbps"] = ts::Json::number(gbps);
+      j["ms_per_unit"] = ts::Json::number(1000 * r.wall_s / units.size());
       j["open_s"] = ts::Json::number(r.open_s);
       j["cpu_s"] = ts::Json::number(r.cpu_s);
       j["cpu_s_per_gb"] = ts::Json::number(gb > 0 ? r.cpu_s / gb : 0.0);

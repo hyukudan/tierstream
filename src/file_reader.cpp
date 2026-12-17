@@ -24,14 +24,12 @@
 #include <liburing.h>
 #include <map>
 #include <thread>
-#include <mutex>
 
 namespace ts {
 namespace {
 struct DriveRing {
   static constexpr unsigned depth = 16;
   static constexpr unsigned chunk = 1u << 20;
-  std::mutex mutex;
   io_uring ring{};
   bool ready = io_uring_queue_init(depth, &ring, 0) == 0;
 
@@ -40,7 +38,6 @@ struct DriveRing {
   }
 
   bool batch(int fd, char* dst, unsigned bytes, uint64_t offset) {
-    std::lock_guard<std::mutex> lock(mutex);
     if (!ready) return false;
     unsigned count = 0;
     for (unsigned pos = 0; pos < bytes; pos += chunk) {
@@ -87,9 +84,9 @@ struct DriveRing {
 };
 
 DriveRing& drive_ring(uint64_t device) {
-  static std::mutex mutex;
-  static std::map<uint64_t, DriveRing> rings;
-  std::lock_guard<std::mutex> lock(mutex);
+  // Each volume pool worker can submit its chunk while peers wait for CQEs.
+  // Reuse the ring on that worker without serializing an entire NVMe device.
+  static thread_local std::map<uint64_t, DriveRing> rings;
   return rings[device];
 }
 }  // namespace

@@ -823,8 +823,8 @@ lookup tables (Engram) unbuffered (study §6.5).
   {
     "schema": "tierstream/stripe-ranges-v2",
     "primary": "experts.bin",
-    "size": 288840744960,
-    "expert_bytes": 18804736,
+    "size": 288777830400,
+    "expert_bytes": 18800640,
     "experts_per_layer": 384,
     "weights": [2, 3, 3],
     "drive": 1,
@@ -841,6 +841,18 @@ lookup tables (Engram) unbuffered (study §6.5).
   expert boundary. Only secondary storage pads that chunk. The `tierstream/stripe-v2` manifests encode
   the resulting runs and expert stride. Reads use these placements at every request size and fall back to
   the primary on failure. Uniform v1 stripes retain adaptive routing.
+
+  For one file per layer, use the actual basename and size (7,219,445,760 bytes for 384 experts).
+  Layer numbers are local to the file. On layers 0, 1, 13 and 14 use `[0]` as the exclusion list
+  and build only E. On other layers use `[]` and build both E and D. Start with empty secondary
+  directories so no old D manifest can be picked up. The eight logical extents are seven of
+  574 pages and one of 572 pages (4 KiB pages). No padding is needed in the primary.
+
+  Use `ts-read-bench --file layer-02.bin --unit-bytes 18800640 --pattern random-unit --units 512 --depth 1`
+  with and without `--weight-dirs "E:\models\ds41-stripe;D:\models\ds41-stripe"`. This samples
+  complete experts with replacement. Plain `random` samples arbitrary page offsets. At depth greater
+  than one, `ms_per_unit` is amortized wall time. Use `--batch` to exercise vector reads, which
+  submit up to eight whole v2 experts together. Check location counters and fallback bytes.
 - **Session.** The registry lookup key is (canonical primary, directories, direct flag). Reuse requires matching
   `drive_readers` (1..32, default 4), unchanged file identities and manifests, matching caller digest when supplied,
   and verification at least as strict as requested. A directory with no manifest stays reusable while it stays absent.

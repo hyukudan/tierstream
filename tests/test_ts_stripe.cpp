@@ -361,6 +361,10 @@ void run_block_placement(const fs::path& root) {
 }
 
 void run_weighted(const fs::path& root) {
+  const auto grid = ts::expert_grid(18800640, 7219445760ULL);
+  check(grid.count(7219445760ULL) == 384 * 8 && grid.chunk_bytes == 574 * 4096 &&
+        grid.length(7, 7219445760ULL) == 572 * 4096 && grid.offset(8) == 18800640,
+        "DS41 expert grid and short final extent");
   constexpr uint64_t expert = 255 * 4096, total = 15 * expert;
   const auto primary = root / "experts.bin", ranges = root / "experts.json";
   std::string bytes(total, 0);
@@ -398,6 +402,16 @@ void run_weighted(const fs::path& root) {
     check(!now.fallback_bytes && !now.verify_fail, "unexpected fallback");
     prev = now;
   }
+  // Mix a guard and an ordinary expert, out of order, in one vector.
+  ss_mfile_io batch[] = {{dst.get(), 2 * expert, expert}, {dst.get() + expert, 0, expert}};
+  file->preadv(batch, 2);
+  check(!std::memcmp(dst.get(), bytes.data() + 2 * expert, expert) &&
+        !std::memcmp(dst.get() + expert, bytes.data(), expert), "weighted batch bytes");
+  ss_mfile_counters after{};
+  after.struct_size = sizeof(after);
+  file->counters(&after);
+  check(after.bytes[2] - prev.bytes[2] == 96 * 4096 &&
+        after.bytes[1] - prev.bytes[1] == 255 * 4096 && !after.fallback_bytes, "weighted batch routing");
   check(file->pread(dst.get(), total, 0) == total && !std::memcmp(dst.get(), bytes.data(), total),
         "cross-expert read");
 }

@@ -126,6 +126,7 @@ TEST(read_bench_primary_patterns) {
   for (const std::vector<std::string>& extra : std::vector<std::vector<std::string>>{
            {"--pattern", "seq", "--unit-bytes", "4194304", "--units", "16", "--depth", "4"},
            {"--pattern", "seq", "--unit-bytes", "4194304", "--units", "16", "--depth", "4", "--batch"},
+           {"--pattern", "random-unit", "--unit-bytes", "1048576", "--units", "24", "--depth", "3"},
            {"--pattern", "random", "--unit-bytes", "1048576", "--units", "24", "--depth", "3", "--seed", "7"},
            {"--pattern", "seq", "--unit-bytes", "4194304", "--units", "10", "--depth", "2", "--buffered"}}) {
     std::vector<std::string> args = extra;

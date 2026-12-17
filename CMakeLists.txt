@@ -90,6 +90,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND STRIX_TS_IO_URING)
       target_compile_definitions(tierstream PRIVATE STRIX_TS_HAVE_IO_URING=1)
       target_include_directories(tierstream PRIVATE "${URING_INCLUDE_DIR}")
       target_link_libraries(tierstream PRIVATE "${URING_LIBRARY}")
+      set(ts_uring_link "${URING_LIBRARY}")  # also needed by consumers linking the archive by path
     endif()
   endif()
 endif()
@@ -303,7 +304,7 @@ if(TS_TESTS)
   add_executable(ts-test-old-abi tests/test_capi.c)
   add_dependencies(ts-test-old-abi tierstream)
   target_include_directories(ts-test-old-abi PRIVATE include)
-  set(ts_old_abi_deps Threads::Threads)  # what an engine linking the file links itself
+  set(ts_old_abi_deps Threads::Threads ${ts_uring_link})  # what an engine linking the file links itself
   if(WIN32)
     list(APPEND ts_old_abi_deps avrt winmm bcrypt)
   endif()

@@ -1047,10 +1047,17 @@ void MFile::preadv(const ss_mfile_io* ios, uint32_t n) {
   // medium ios (kBalanceBytes..kSplitBytes) are routed whole like a medium pread, each reserved in flight before the
   // next is routed; balanced routing also reserves the small ios. Each is released when it finished, at the latest
   // when this call ends.
-  bool multi_loc = impl_->locs.size() > 1;
+  // v2 placement is fixed. Submit a bounded batch of expert chunks together
+  // through the scattered path instead of waiting for read_large per expert.
+  // Keep the pool path for larger batches to bound outstanding Windows IRPs.
+  const auto expert = impl_->grid.expert_bytes;
+  bool expert_batch = expert && n <= 8;
+  for (uint32_t i = 0; expert_batch && i < n; ++i)
+    expert_batch = ios[i].bytes == expert && ios[i].offset % expert == 0;
+  const bool route_by_size = !expert_batch && impl_->locs.size() > 1;
   Impl::Flight flight(*impl_);
   bool any_medium = false;
-  for (uint32_t i = 0; i < n; ++i) any_medium |= multi_loc && ios[i].bytes >= kBalanceBytes && ios[i].bytes < kSplitBytes;
+  for (uint32_t i = 0; i < n; ++i) any_medium |= route_by_size && ios[i].bytes >= kBalanceBytes && ios[i].bytes < kSplitBytes;
   const bool track = impl_->track_small();
   {
     Impl::Route r = any_medium ? impl_->route_large_shares() : Impl::Route{};
@@ -1065,7 +1072,7 @@ void MFile::preadv(const ss_mfile_io* ios, uint32_t n) {
         }
     size_t from = pieces.size();
     for (uint32_t i = 0; i < n; ++i)
-      if (!(multi_loc && ios[i].bytes >= kSplitBytes) && !(any_medium && ios[i].bytes >= kBalanceBytes))
+      if (!(route_by_size && ios[i].bytes >= kSplitBytes) && !(any_medium && ios[i].bytes >= kBalanceBytes))
         impl_->plan(ios[i].dst, ios[i].bytes, ios[i].offset, pieces, n >= kSplitBatch && (i & 1));
     if (track)
       for (size_t k = from; k < pieces.size(); ++k) flight.add_locked(pieces[k]);
@@ -1079,7 +1086,7 @@ void MFile::preadv(const ss_mfile_io* ios, uint32_t n) {
       for (uint32_t i = 0; i < n; ++i)
         if (on && ios[i].bytes >= kSplitBytes) m.read_large(ios[i].dst, ios[i].bytes, ios[i].offset);
     }
-  } large{*impl_, ios, n, multi_loc};
+  } large{*impl_, ios, n, route_by_size};
 #if defined(_WIN32)
   // Large pieces go to their drives' pools (concurrent sub-reads, the whole-chunk hash on the reader threads); the small
   // ones (record pages) are issued from this thread, all at once. Every pool job is waited for before returning.
@@ -1121,6 +1128,8 @@ void MFile::preadv(const ss_mfile_io* ios, uint32_t n) {
       require(q->ov.hEvent != nullptr, SS_E_IO, "mfile preadv event creation failed");
       pending.push_back(std::move(q));
     }
+    std::vector<std::pair<size_t, size_t>> released;
+    released.reserve(pending.size());
     for (auto& q : pending) {
       auto& p = q->piece;
       q->fault = p.loc ? impl_->locs[p.loc]->fault() : 0;
@@ -1135,8 +1144,6 @@ void MFile::preadv(const ss_mfile_io* ios, uint32_t n) {
     // First wait for every secondary completion, then permit primary fallback into any destination. Each piece leaves
     // the bytes in flight once its read completed (a later verification failure still re-reads it from the primary);
     // the completions found together are released under one lock.
-    std::vector<std::pair<size_t, size_t>> released;
-    released.reserve(pending.size());
     for (size_t i = 0; i < pending.size(); ++i) {
       auto& q = pending[i];
       DWORD got = 0;
