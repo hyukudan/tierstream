@@ -75,7 +75,7 @@ class DgCtx {
   virtual void set_sched(uint32_t wb_defer, uint32_t flush_ready) = 0;
   virtual void set_clean_evict(uint32_t on) = 0;
   virtual void set_pf_revert_unused(uint32_t on) = 0;
-  virtual uint32_t residency(ss_dg_unit* out, uint32_t cap) = 0;
+  virtual uint32_t residency(ss_dg_unit* out, uint32_t cap, bool seed = false) = 0;
   // Window prefetch (ss.h: Window prefetch), between tokens.
   virtual void winpf_set(const DgWinpf& w) = 0;
   virtual void window_hint(const int32_t* symbols, const float* weights, uint32_t rows) = 0;

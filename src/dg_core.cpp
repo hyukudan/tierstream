@@ -341,6 +341,10 @@ void DgCore::undo_pending(const Pending& p) {
       --st_.bank_kept;
     }
   } else {
+    if (x.block >= 0) {
+      free_blocks_.push_back(x.block);
+      x.block = -1;
+    }
     unlink(p.key);
     --on_device_;
     coming_.erase(std::find(coming_.begin(), coming_.end(), p.key));
@@ -545,6 +549,8 @@ bool DgCore::advise_land(uint32_t g, uint32_t unit) {
 }
 
 bool DgCore::land(uint32_t k) {
+  // Never queue advice behind demand or build up a backlog of speculative reads.
+  if (!pending_.empty() || !t_->disk_idle()) return false;
   Entry& x = e_[k];
   reclaim_lands();
   if (free_lands_.empty()) {  // a prediction never displaces another landing
@@ -653,6 +659,32 @@ std::vector<uint32_t> DgCore::residency() const {
   out.reserve(on_device_);
   for (uint32_t k = head_; k != kNone; k = e_[k].next)
     if (e_[k].home == Home::Device) out.push_back(k);
+  return out;
+}
+
+// Read immutable file bytes straight into their future RAM home. Only Host
+// entries are quiescent. Never steal a block from an outstanding transfer.
+int32_t DgCore::warm_block() {
+  if (!c_.file_backed || c_.no_admit) return -1;
+  if (free_blocks_.empty() && !drop_host_lru()) return -1;
+  const int32_t b = free_blocks_.back();
+  free_blocks_.pop_back();
+  return b;
+}
+
+std::vector<uint32_t> DgCore::seed_order() const {
+  auto out = residency();
+  if (!c_.disk_tier) return out;
+  for (uint32_t k = hhead_; k != kNone; k = e_[k].hnext) out.push_back(k);
+  for (uint32_t k = 0; k < keys_; ++k)
+    if (e_[k].home == Home::File || e_[k].home == Home::Landed)
+      out.push_back(k);
+  // Preserve device and host LRU order for ties. Untouched file keys only
+  // fill gaps left by duplicate backing when demand history is short.
+  std::stable_sort(out.begin(), out.end(), [this](uint32_t a, uint32_t b) {
+    return e_[a].demand_epoch > e_[b].demand_epoch;
+  });
+  out.resize(std::min<size_t>(out.size(), size_t(c_.persistent_slots - c_.spare_target) + c_.home_blocks));
   return out;
 }
 
@@ -1314,6 +1346,7 @@ bool DgCore::fetch_impl(uint32_t g, uint32_t unit, bool prefetch, bool budgeted)
       }
       const bool warm = !guard || (x.demand_epoch && epoch_ - x.demand_epoch < 512);
       stage = bank && warm ? keep_block() : -1;  // dg_bank_keep: into its RAM home (no staging buffer), else staged
+      if (stage < 0 && !prefetch) stage = warm_block();
       if (stage < 0) stage = take_stage();
       const auto t0 = std::chrono::steady_clock::now();
       h = t_->read_slot_begin(k, stage, slot);
@@ -1329,14 +1362,18 @@ bool DgCore::fetch_impl(uint32_t g, uint32_t unit, bool prefetch, bool budgeted)
     }
     if (uint32_t(stage) < c_.blocks) {  // dg_bank_keep: the block is the unit's; to_lower makes it its RAM home
       x.block = stage;
-      x.keep_mid = c_.bank_keep == 2;
-      ++st_.bank_kept;
+      x.keep_mid = bank && c_.bank_keep == 2;
+      if (bank) ++st_.bank_kept;
     }
     if (!pending_.empty()) ++st_.disk_overlapped;
     pending_.push_back({k, slot, stage, s, prefetch, bank, free_counted, h, entries_});
     st_.disk_max_in_flight = std::max<uint64_t>(st_.disk_max_in_flight, pending_.size());
     set_entry(k, slot);  // the mirror now (as a synchronous fetch), the device's entry with the copy
   } else if (x.home == Home::Landed) {  // its landing block is free again once this copy's event completed
+    if (!prefetch) {
+      x.block = warm_block();
+      if (x.block >= 0) t_->h2h(land_block(x.land), x.block);
+    }
     copy_in(s, k, slot, land_block(x.land));
     void* ev = event();
     try {
@@ -1426,7 +1463,7 @@ void DgCore::use(uint32_t g, uint32_t unit, bool was_miss) {
       ++st_.miss_layers;
     }
   }
-  if (c_.scored) x.demand_epoch = epoch_;  // a demand use (never a prefetch, a resurrection, a seed)
+  x.demand_epoch = c_.scored ? epoch_ : st_.tokens + 1;  // a demand use (never a prefetch, a resurrection, a seed)
   if (x.via_prefetch && !x.used) {
     x.used = true;
     ++st_.prefetch_used;
@@ -3381,7 +3418,7 @@ void DgCore::check() const {
     const Entry& x = e_[p.key];
     const bool kept_block = uint32_t(p.stage) < c_.blocks;  // dg_bank_keep: read into its own block
     if ((x.home != Home::Coming && x.home != Home::Bank) || x.slot != p.slot || x.pf_done ||
-        x.block != (kept_block ? p.stage : -1) || (kept_block && (!c_.bank_keep || !p.bank)) ||
+        x.block != (kept_block ? p.stage : -1) || (kept_block && (p.prefetch || (!c_.file_backed && !(c_.bank_keep && p.bank)))) ||
         table_[p.key] != p.slot || p.bank != (x.home == Home::Bank) || p.prefetch != x.via_prefetch)
       broken("a file read in flight does not match its key");
     if (!kept_block) take(stage_used, int64_t(p.stage) - int64_t(c_.blocks), "a staging buffer with two reads in flight");

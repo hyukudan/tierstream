@@ -702,6 +702,9 @@ SS_API ss_status ss_dg_keep(ss_ctx* c, int g, const int32_t* ids, int n);
  * written). A file of them written at shutdown seeds the next ss_open (dg_seed): the hot experts first. */
 #define SS_DG_RESIDENCY 1
 SS_API ss_status ss_dg_residency(ss_ctx* c, ss_dg_unit* out, uint32_t cap, uint32_t* total);
+/* As residency, but for restart only. Three-tier includes demand-ranked file and host keys up to both tiers. */
+#define SS_DG_SEED_ORDER 1
+SS_API ss_status ss_dg_seed_order(ss_ctx* c, ss_dg_unit* out, uint32_t cap, uint32_t* total);
 SS_API ss_status ss_dg_set_sched(ss_ctx* c, uint32_t wb_defer, uint32_t flush_ready);
 SS_API ss_status ss_dg_set_budgets(ss_ctx* c, uint32_t spare_target, uint32_t prefetch_per_layer,
                                    uint32_t prefetch_per_token);

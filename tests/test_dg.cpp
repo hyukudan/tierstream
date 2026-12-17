@@ -74,6 +74,8 @@ class Scripted final : public DgTransport {
     push(s, {H2D, slot, block});
   }
   void d2d(int32_t src, int32_t dst) override { fault("d2d"); push(kDem, {D2D, src, dst}); sync(kDem); }
+  bool idle = true;
+  bool disk_idle() override { return idle; }
   void h2h(int32_t src, int32_t dst) override { fault("h2h"); push(kDem, {H2H, src, dst}); sync(kDem); }
   unsigned d2h_calls = 0;
   void d2h(int32_t slot, int32_t block) override {
@@ -6930,6 +6932,40 @@ TEST(dg_landing_off_is_today) {
 
 // Predicted file-homed units land (no slot taken); a demand of a landed one copies it from its landing block (no file
 // read); one never demanded goes back to its file at the boundary (TTL 1), its block free.
+TEST(dg_file_backed_demand_warms_both_sources) {
+  const auto disk = land_disk();
+  ResRig r({24, 24, 24}, 24, 8, 0, false, &disk, 4, 3, 0u, [](DgConfig& c) {
+    land_tweak(4)(c);
+    c.clean_evict = c.file_backed = true;
+  });
+  r.t->set_eager(true);
+  r.core->begin_token(++r.seq);
+  serve_layer(r, 0, {0});
+  const uint32_t prediction = 5;
+  r.t->idle = false;
+  r.core->serve_prediction(1, &prediction, 1);
+  CHECK_EQ(r.t->reads(), 0u);
+  r.t->idle = true;
+  r.core->serve_prediction(1, &prediction, 1);
+  CHECK_EQ(r.core->stats().landing_issued, 1u);
+  CHECK_EQ(r.core->free_slots(), 8u);
+  serve_layer(r, 1, {5, 7});
+  serve_layer(r, 2, {1});
+  r.core->end_token({});
+  r.verify();
+  CHECK(r.v.what.empty());
+  CHECK_EQ(r.core->stats().landing_promoted, 1u);
+  CHECK_EQ(r.core->stats().disk_reads, 2u);
+  CHECK_EQ(r.core->stats().disk_drops, 3u);
+  CHECK_EQ(r.core->stats().wb_issued_bytes, 0u);
+  CHECK_EQ(r.core->backed_units(), 3u);
+  const auto seed = r.core->seed_order();
+  CHECK_EQ(seed.size(), 28u);
+  CHECK_EQ(std::set<uint32_t>(seed.begin(), seed.end()).size(), seed.size());
+  for (uint32_t k : {0u, 29u, 31u, 49u})
+    CHECK(std::find(seed.begin(), seed.begin() + 4, k) != seed.begin() + 4);
+}
+
 TEST(dg_landing_promotes_without_a_file_read) {
   const auto disk = land_disk();
   ResRig r({24, 24, 24}, 24, 8, 8, false, &disk, 4, 3, 0u, land_tweak(4));

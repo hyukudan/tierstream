@@ -95,6 +95,7 @@ class DgTransport {
   // Landings (dg_landing_blocks): the same verified read into landing block `block` (blocks + disk_staging + i), queued
   // behind every demand read the transport has not started yet. Ended and queried as read_unit_begin's handles (an
   // end of one still queued starts it first). Default: read_unit_begin.
+  virtual bool disk_idle() { return true; }
   virtual void* read_landing_begin(uint32_t key, int32_t block) { return read_unit_begin(key, block); }
   // A landing read that is not running (never started, still queued behind the cap; or a chunked one that yielded its
   // reader part-way) is dropped: true = nothing will be written into its block any more and the handle is gone (never
@@ -543,6 +544,7 @@ class DgCore {
   // The device-resident keys (home Device) in recency order, most recent first (persist: a usage / residency file
   // written at shutdown seeds the next open's placement).
   std::vector<uint32_t> residency() const;
+  std::vector<uint32_t> seed_order() const;
   bool wb_defer() const { return c_.wb_defer; }
   // Between tokens: dg_clean_evict at runtime (from the next victim on; reset_open restores the open's setting).
   void set_clean_evict(bool on);
@@ -697,6 +699,7 @@ class DgCore {
   void* finish_deferred_front();             // the front's remaining parts, then record_deferred_front(false)
   void force_free_slot();
   int32_t take_bank_slot(uint32_t g);
+  int32_t warm_block();
   int32_t keep_block();  // dg_bank_keep: a bank file miss's block (-1: a staging buffer)
   void write_entry(DgTransport::Stream s, uint32_t k, int32_t v);
   void set_entry(uint32_t k, int32_t v);  // the mirror's entry, marked for the next upload (dg_core.cpp)

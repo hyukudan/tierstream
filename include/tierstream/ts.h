@@ -140,6 +140,7 @@ typedef ss_tier_mode ts_tier_mode;
 #define TS_DG_DISK_QUEUE_AUTO SS_DG_DISK_QUEUE_AUTO
 #define TS_DG_DISK_RECEIPTS SS_DG_DISK_RECEIPTS
 #define TS_DG_DISK_TIER SS_DG_DISK_TIER
+#define TS_DG_FILE_BACKED_EVICT SS_DG_FILE_BACKED_EVICT
 #define TS_DG_LANDING SS_DG_LANDING
 #define TS_DG_LANDING_YIELD SS_DG_LANDING_YIELD
 #define TS_DG_LAYER_TOKEN SS_DG_LAYER_TOKEN
@@ -156,6 +157,7 @@ typedef ss_tier_mode ts_tier_mode;
 #define TS_DG_RESIDENCY SS_DG_RESIDENCY
 #define TS_DG_ROUNDS SS_DG_ROUNDS
 #define TS_DG_SCORED SS_DG_SCORED
+#define TS_DG_SEED_ORDER SS_DG_SEED_ORDER
 #define TS_DG_SET_POLICY SS_DG_SET_POLICY
 #define TS_DG_SET_SCHED SS_DG_SET_SCHED
 #define TS_HAVE_PACK SS_HAVE_PACK
@@ -230,6 +232,7 @@ TS_API ss_status ts_dg_enqueue_wait(ss_ctx* c, int g, void* stream);
 TS_API ss_status ts_dg_enqueue_end(ss_ctx* c, void* stream);
 TS_API ss_status ts_dg_keep(ss_ctx* c, int g, const int32_t* ids, int n);
 TS_API ss_status ts_dg_residency(ss_ctx* c, ss_dg_unit* out, uint32_t cap, uint32_t* total);
+TS_API ss_status ts_dg_seed_order(ss_ctx* c, ss_dg_unit* out, uint32_t cap, uint32_t* total);
 TS_API ss_status ts_dg_set_sched(ss_ctx* c, uint32_t wb_defer, uint32_t flush_ready);
 TS_API ss_status ts_dg_set_budgets(ss_ctx* c, uint32_t spare_target, uint32_t prefetch_per_layer, uint32_t prefetch_per_token);
 TS_API ss_status ts_dg_timeline_sized(const ss_ctx* c, int g, ss_dg_layer_timeline* out, uint32_t size);

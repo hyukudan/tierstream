@@ -1020,6 +1020,12 @@ ss_status ss_dg_residency(ss_ctx* c, ss_dg_unit* out, uint32_t cap, uint32_t* to
     *total = dg_ctx(c, "ss_dg_residency").residency(out, cap);
   });
 }
+ss_status ss_dg_seed_order(ss_ctx* c, ss_dg_unit* out, uint32_t cap, uint32_t* total) {
+  return ctx_guard(c, [&] {
+    need(total != nullptr && (cap == 0 || out != nullptr), "ss_dg_seed_order: bad arguments");
+    *total = dg_ctx(c, "ss_dg_seed_order").residency(out, cap, true);
+  });
+}
 ss_status ss_dg_set_sched(ss_ctx* c, uint32_t wb_defer, uint32_t flush_ready) {
   return ctx_guard(c, [&] { dg_ctx(c, "ss_dg_set_sched").set_sched(wb_defer, flush_ready); });
 }

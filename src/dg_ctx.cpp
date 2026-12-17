@@ -320,6 +320,11 @@ class DeviceTransport final : public DgTransport {
   bool read_unit_done(void* handle) override { return !pool || pool->done(handle); }
   // landings: the same read on the pool's landing queue (behind every demand read not started yet), in chunks that
   // yield to demand reads (landing_steps) or whole
+  bool disk_idle() override {
+    if (!pool) return false;
+    const auto n = pool->counts();
+    return !n.queued && !n.landing_queued && n.running == n.landing_running;
+  }
   void* read_landing_begin(uint32_t key, int32_t block) override {
     if (!pool) return DgTransport::read_landing_begin(key, block);
     char* dst = host_block(block);
@@ -666,9 +671,9 @@ class DeviceDgCtx final : public DgCtx {
     fold();
   }
 
-  uint32_t residency(ss_dg_unit* out, uint32_t cap) override {
+  uint32_t residency(ss_dg_unit* out, uint32_t cap, bool seed) override {
     require(!in_token_, SS_E_INVALID, "ss_dg_residency: between tokens only");
-    const std::vector<uint32_t> keys = core_->residency();
+    const std::vector<uint32_t> keys = seed ? core_->seed_order() : core_->residency();
     const uint32_t n = uint32_t(std::min<size_t>(keys.size(), cap));
     for (uint32_t i = 0; i < n; ++i) {
       const uint32_t g = core_->gated_of(keys[i]);
