@@ -113,8 +113,8 @@ class MFileSource final : public SourceFile {
     ss_mfile_counters c{};
     c.struct_size = sizeof c;
     file_->counters(&c);
-    const uint32_t all = (1u << c.locations) - 1;
-    return c.locations != 0 && (c.direct_mask & all) == all;
+    const uint32_t active = ((1u << c.locations) - 1) & ~c.disabled_mask;
+    return active != 0 && (c.direct_mask & active) == active;
   }
   // Larger descriptor alignments must not extend a covering read past the session's aligned EOF.
   uint64_t alignment(uint64_t) const override { return MFile::kAlign; }
