@@ -51,6 +51,21 @@ class Immediate final : public DgTransport {
     block_[size_t(block)] = int32_t(key);
     ++file_reads;
   }
+  std::atomic<bool> idle{true};
+  std::atomic<uint32_t> issued{0};
+  bool disk_idle() override { return idle.load(); }
+  void* read_landing_begin(uint32_t key, int32_t block) override {
+    read_unit(key, block);
+    ++issued;
+    return this;
+  }
+  bool read_unit_done(void* handle) override { return handle != this; }  // landings stay pending until demanded
+  std::atomic<uint32_t> ended{0};
+  uint64_t read_landing_end(void*, LandingEnd* result) override {
+    *result = LandingEnd{};
+    ++ended;
+    return 0;
+  }
   uint64_t file_reads = 0;
   uint32_t parts() const override { return 1; }
   uint64_t part_bytes(uint32_t) const override { return 8192; }
@@ -104,7 +119,7 @@ struct Rig {
   // wb_defer: the boundary's write-backs are issued by the service after each served layer.
   explicit Rig(std::chrono::milliseconds timeout = std::chrono::milliseconds(2000), uint32_t max_ids = 8,
                bool with_began = false, bool wb_defer = false, bool scored = false, bool wb_on_d2h = false,
-               uint32_t spare = 12, uint32_t disk = 0) {
+               uint32_t spare = 12, uint32_t disk = 0, uint32_t lands = 0) {
     ts::DgConfig c;
     c.n_units.assign(G, U);
     c.persistent_slots = 48 + spare;
@@ -118,13 +133,14 @@ struct Rig {
       c.disk_queue = disk == 1 ? 1 : 2;  // synchronous reads / reads in flight
       c.inclusive = disk == 3 ? 2 : 0;   // the inclusive share (clean copies)
     }
+    c.landing_blocks = lands;
     c.spare_target = spare;
     c.prefetch_reserve = spare < 3 ? spare : 3;
     c.wb_defer = wb_defer;
     c.wb_on_d2h = wb_on_d2h;  // dg_wb_stream
     c.scored = scored;
     c.max_ids = max_ids;
-    t = std::make_unique<Immediate>(G * U, c.persistent_slots + 2 * c.bank_slots, c.blocks + c.disk_staging,
+    t = std::make_unique<Immediate>(G * U, c.persistent_slots + 2 * c.bank_slots, c.blocks + c.disk_staging + lands,
                                     ready.data());
     t->set_lm_ready(lm_ready.data());
     core = std::make_unique<DgCore>(c, t.get());
@@ -463,6 +479,64 @@ TEST(dg_service_layer_tokens) {
 
 // Layer tokens on the three-tier placement: random rounds with file-homed units (reads synchronous, in flight, with
 // an inclusive share), wb_defer on and off; every read exact, the core consistent at every boundary.
+TEST(dg_service_rolling_two_horizons) {
+  for (bool multipart : {false, true}) {
+    Rig r(std::chrono::milliseconds(5000), 8, false, false, false, false, 12, 2, 4);
+    uint32_t ids[4] = {};
+    for (uint32_t g : {2u, 3u}) {
+      while (ids[g] < Rig::U) {
+        const auto key = r.core->key(g, ids[g]);
+        if (r.core->slot_of(key) < 0 && r.core->block_of(key) < 0) break;
+        ++ids[g];
+      }
+      CHECK(ids[g] < Rig::U);
+    }
+    while (ids[1] < Rig::U && r.core->slot_of(r.core->key(1, ids[1])) >= 0) ++ids[1];
+    CHECK(ids[1] < Rig::U);
+    auto begin = [&](uint32_t g) {
+      ++r.seq;
+      if (multipart) {
+        r.core->set_layer_token(g, {});
+        r.svc->begin_layer(r.seq, g, 1);
+      } else r.svc->begin(r.seq);
+    };
+    auto serve = [&](uint32_t g) {
+      if (multipart) {
+        if (r.do_export_part(g, 0, {ids[g]}, r.seq)) CHECK(r.do_wait_part(0));
+      } else if (r.do_export(g, {ids[g]}, 0, r.seq)) CHECK(r.do_wait(g));
+      CHECK(r.do_read(g, {ids[g]}));
+    };
+    auto finish = [&] {
+      if (multipart) r.do_end_layer();
+      CHECK_EQ(int(r.svc->wait_terminal(r.seq, std::chrono::milliseconds(5000))), int(DgService::kServed));
+      r.core->end_token({});
+      r.core->check();
+    };
+    r.t->idle = false;
+    begin(1);
+    if (!multipart) serve(0);
+    for (uint32_t g : {2u, 3u}) CHECK(r.svc->landing_hint(g, &ids[g], 1));
+    serve(1);  // demand progresses even while both hints are backpressured
+    CHECK_EQ(r.t->issued.load(), 0u);
+    r.t->idle = true;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (r.t->issued.load() < 2 && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+    CHECK_EQ(r.t->issued.load(), 2u);
+    CHECK_EQ(r.t->ended.load(), 0u);
+    for (uint32_t g : {2u, 3u}) {
+      if (multipart) {
+        finish();
+        begin(g);
+      }
+      CHECK_EQ(r.t->ended.load(), g - 2);
+      serve(g);  // only this layer's read should be promoted to demand
+      CHECK_EQ(r.t->ended.load(), g - 1);
+    }
+    finish();
+    CHECK_EQ(r.core->stats().landing_promoted, 2u);
+  }
+}
+
 TEST(dg_service_layer_tokens_three_tier) {
   for (uint32_t disk = 1; disk <= 3; ++disk)
     for (const bool defer : {false, true}) {

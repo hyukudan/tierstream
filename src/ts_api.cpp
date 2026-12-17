@@ -70,6 +70,7 @@ ss_status ts_dg_boundary_timeline_sized(const ss_ctx* c, ss_dg_boundary_timeline
 ss_status ts_stats_dg_sized(const ss_ctx* c, ss_dg_stats* out, uint32_t size) { return ss_stats_dg_sized(c, out, size); }
 void ts_dg_winpf_defaults_sized(ss_dg_winpf_params* p, uint32_t size) { ss_dg_winpf_defaults_sized(p, size); }
 ss_status ts_dg_winpf_set(ss_ctx* c, const ss_dg_winpf_params* p) { return ss_dg_winpf_set(c, p); }
+ss_status ts_dg_landing_hint(ss_ctx* c, uint32_t target_g, const uint32_t* ids, uint32_t n) { return ss_dg_landing_hint(c, target_g, ids, n); }
 ss_status ts_dg_window_hint(ss_ctx* c, const int32_t* symbols, const float* weights, uint32_t rows) { return ss_dg_window_hint(c, symbols, weights, rows); }
 ss_status ts_recipe_from_text(const char* text, size_t len, const char* origin, ss_recipe** out) { return ss_recipe_from_text(text, len, origin, out); }
 ss_status ts_recipe_from_file(const char* path, ss_recipe** out) { return ss_recipe_from_file(path, out); }

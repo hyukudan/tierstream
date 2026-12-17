@@ -8,6 +8,7 @@
 // u32 units, u64 unit_bytes, the descriptor's per-unit xxh64 list (a descriptor without unit hashes cannot load one).
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -25,6 +26,11 @@ struct DgScoring {
 
 inline bool scored_admission(double candidate, double victim, uint64_t previous, uint64_t now) {
   return previous && previous < now && now - previous < 128 && candidate > 1.25 * victim;
+}
+
+// Age each key lazily, including nonresidents. Multipart epochs advance once per layer.
+inline uint32_t dg_frequency(uint8_t hits, uint64_t age, uint64_t interval) {
+  return hits >> std::min<uint64_t>(4, age / interval);
 }
 
 constexpr uint32_t kDgScoreWindow = 16;      // unions in the frequency ring

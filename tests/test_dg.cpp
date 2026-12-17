@@ -6932,6 +6932,79 @@ TEST(dg_landing_off_is_today) {
 
 // Predicted file-homed units land (no slot taken); a demand of a landed one copies it from its landing block (no file
 // read); one never demanded goes back to its file at the boundary (TTL 1), its block free.
+TEST(dg_hotpin_multipart_hysteresis) {
+  const auto disk = disk_flags(8, 2, 2);
+  ResRig r({8}, 2, 2, 0, true, &disk, 0, 3, 0, [](DgConfig& c) {
+    c.hotpin = c.scored_auto = true;
+  });
+  r.t->set_eager(true);
+  auto step = [&](uint32_t candidate) {
+    r.core->set_layer_token(0);
+    r.core->begin_token(++r.seq);
+    for (uint32_t part = 0; part < 2; ++part) {
+      r.core->set_part(part);
+      const uint32_t ids[] = {0, candidate};
+      const uint64_t mask = r.t->entry(candidate) < 0 ? 2 : 0;
+      r.core->serve_demand(0, ids, 2, mask);
+      if (mask) CHECK_EQ(r.t->ready_part(part), r.seq);
+      CHECK_EQ(r.t->slot_holds(r.t->entry(candidate)), int32_t(candidate));
+      r.core->serve_use(0, ids, 2, mask);
+    }
+    r.core->end_token({});
+    r.verify();
+    CHECK(r.v.what.empty());
+  };
+  for (int i = 0; i < 4; ++i) step(1);
+  // One count per distinct layer token, despite duplicate parts. Five
+  // hits tie the 1.25x threshold and leave the incumbent in place.
+  for (int i = 0; i < 5; ++i) {
+    step(2);
+    CHECK(r.core->slot_of(1) >= 0);
+    CHECK(r.core->slot_of(2) < 0);
+  }
+  step(2);
+  CHECK(r.core->slot_of(0) >= 0);
+  CHECK(r.core->slot_of(1) < 0);
+  CHECK(r.core->slot_of(2) >= 0);
+  CHECK_EQ(r.core->stats().cold_bypass, 1u);
+  CHECK_EQ(r.core->stats().hot_protected_skips, 5u);
+}
+
+TEST(dg_hotpin_cold_scan_and_reuse) {
+  for (uint32_t ram : {0u, 4u}) {
+    const auto disk = disk_flags(32, 8, 8 + ram);
+    ResRig r({32}, 8, 4, 0, true, &disk, ram, 3, 0, [](DgConfig& c) {
+      c.hotpin = c.scored_auto = c.clean_evict = c.file_backed = true;
+    });
+    r.t->set_eager(true);
+    auto step = [&](uint32_t id) {
+      r.core->begin_token(++r.seq);
+      serve_layer(r, 0, {0, id});
+      r.core->end_token({});
+      r.verify();
+      CHECK(r.v.what.empty());
+    };
+    const auto hosts = r.core->host_order();
+    const auto initial = r.core->table();
+    for (uint32_t k = 12; k < 32; ++k) step(k);
+    CHECK(r.core->table() == initial);
+    CHECK(r.core->host_order() == hosts);
+    CHECK_EQ(r.core->stats().cold_bypass, 20u);
+    CHECK_EQ(r.core->stats().disk_drops, 0u);
+    CHECK_EQ(r.core->stats().evicted, 0u);
+    step(12);
+    if (ram) {
+      CHECK(r.core->slot_of(12) < 0 && r.core->block_of(12) >= 0);
+      CHECK_EQ(r.core->stats().ram_promotions, 1u);
+      step(12);
+    }
+    CHECK(r.core->slot_of(12) >= 0);
+    CHECK_EQ(r.core->slot_of(0), initial[0]);
+    CHECK_EQ(r.core->stats().disk_reads, 21u);
+    CHECK_EQ(r.core->stats().wb_issued_bytes, 0u);
+  }
+}
+
 TEST(dg_file_backed_demand_warms_both_sources) {
   const auto disk = land_disk();
   ResRig r({24, 24, 24}, 24, 8, 0, false, &disk, 4, 3, 0u, [](DgConfig& c) {

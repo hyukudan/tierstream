@@ -78,6 +78,7 @@ class DgCtx {
   virtual uint32_t residency(ss_dg_unit* out, uint32_t cap, bool seed = false) = 0;
   // Window prefetch (ss.h: Window prefetch), between tokens.
   virtual void winpf_set(const DgWinpf& w) = 0;
+  virtual void landing_hint(uint32_t target, const uint32_t* ids, uint32_t n) = 0;
   virtual void window_hint(const int32_t* symbols, const float* weights, uint32_t rows) = 0;
   virtual void test_mutate(int m) = 0;
   virtual void test_pressure(uint32_t free_per_token, uint32_t evict_recent) = 0;

@@ -1085,6 +1085,12 @@ ss_status ss_dg_winpf_set(ss_ctx* c, const ss_dg_winpf_params* p) {
     dg_ctx(c, "ss_dg_winpf_set").winpf_set(w);
   });
 }
+ss_status ss_dg_landing_hint(ss_ctx* c, uint32_t target_g, const uint32_t* ids, uint32_t n) {
+  return ctx_guard(c, [&] {
+    dg_ctx(c, "ss_dg_landing_hint").landing_hint(target_g, ids, n);
+  });
+}
+
 ss_status ss_dg_window_hint(ss_ctx* c, const int32_t* symbols, const float* weights, uint32_t rows) {
   return ctx_guard(c, [&] {
     need(rows <= uint32_t(SS_DG_MAX_IDS) && (rows == 0 || symbols), "ss_dg_window_hint: bad arguments");

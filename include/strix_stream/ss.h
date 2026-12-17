@@ -899,6 +899,8 @@ typedef struct ss_dg_stats {
    * busy time and the last 16 decisions) */
   uint32_t disk_depth_active, disk_depth_adapt;
   uint64_t disk_depth_changes, disk_depth_calibrations;
+  /* DG_HOTPIN (default on for scored file tiers). Demand-only admission counters. */
+  uint64_t cold_bypass, ram_promotions, hot_protected_skips;
 } ss_dg_stats;
 SS_API ss_status ss_stats_dg_sized(const ss_ctx* c, ss_dg_stats* out, uint32_t size);
 static inline ss_status ss_stats_dg(const ss_ctx* c, ss_dg_stats* out) {
@@ -952,6 +954,10 @@ static inline void ss_dg_winpf_defaults(ss_dg_winpf_params* p) { ss_dg_winpf_def
 /* Between tokens. NULL = the defaults (enable 0). */
 SS_API ss_status ss_dg_winpf_set(ss_ctx* c, const ss_dg_winpf_params* p);
 /* Between tokens (see above). weights may be NULL (all 1). At most SS_DG_MAX_IDS rows per window. */
+/* During a full or multipart gated token, submit 1..64 host unit IDs for a future gated layer.
+ * Requires dg_landing_blocks. Best effort, copied before return. Stale or excess advice is dropped.
+ * Use the engine thread. This never reserves device slots or evicts a resident. */
+SS_API ss_status ss_dg_landing_hint(ss_ctx* c, uint32_t target_g, const uint32_t* ids, uint32_t n);
 SS_API ss_status ss_dg_window_hint(ss_ctx* c, const int32_t* symbols, const float* weights, uint32_t rows);
 #if defined(__CUDACC__) || defined(__HIPCC__)
 /* The slot an engine kernel reads exported unit `id` of gated layer g from, after ss_dg_enqueue_wait(g): the zeroed

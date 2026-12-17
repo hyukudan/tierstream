@@ -159,6 +159,7 @@ struct DgConfig {
   // Scored eviction (SS_POLICY_SCORED, docs/design.md §3.8): the boundary's victims in score order instead of the
   // recency tail. Integer weights out of 1000 (sum 1000); max_ids = the most ids one export can hold (the unions).
   DgScoring scored;
+  bool hotpin = false;  // DG_HOTPIN, resolved at open
   bool scored_auto = false;
   bool boundary_score = false;  // context: bounded selection of eligible keys; false keeps the public reference
   uint32_t w_trans = 700, w_freq = 200, w_rec = 100;
@@ -245,6 +246,7 @@ struct DgStats {
   // the host's wall time waiting for reads to finish (overlapped reads: below the sum); disk_overlapped = reads begun
   // while another one was still in flight; disk_carried (bytes) = reads ended in a later call than their fetch's (a
   // prefetch read that overlapped the rest of the layer's service, or a window's prior read the start of the token).
+  uint64_t cold_bypass = 0, ram_promotions = 0, hot_protected_skips = 0;
   uint64_t disk_reads = 0, disk_read_bytes = 0, disk_read_ns = 0, disk_stage_waits = 0, disk_drops = 0;
   uint64_t disk_discards = 0, inclusive_kept = 0, inclusive_drops = 0;
   uint64_t disk_wait_ns = 0, disk_overlapped = 0, disk_carried = 0, disk_carried_bytes = 0;
@@ -389,6 +391,9 @@ class DgCore {
   // landings: the transport block a Landing / Landed key holds (-1: none), the landed keys, the reads in flight, the
   // free landing blocks (a block whose copy may still read it is not free yet)
   int32_t landing_block_of(uint32_t k) const { return e_[k].land < 0 ? -1 : land_block(e_[k].land); }
+  bool has_landings() const { return c_.landing_blocks != 0; }
+  // Service thread only. False means retry after demand pressure subsides.
+  bool rolling_land(uint32_t g, uint32_t unit);
   uint32_t landing_units() const { return on_land_; }
   uint32_t landings_in_flight() const { return uint32_t(landing_.size()); }
   uint32_t landing_free() const { return uint32_t(free_lands_.size()); }
@@ -661,6 +666,8 @@ class DgCore {
     uint8_t pf_kind = 0;        // winpf: 0 = generic / demand, 1 = prior, 2 = l+1
     bool pf_late = false;       // winpf: a demand waited for this prefetch's copies
     uint8_t pf_bucket = 0;      // winpf: the l+1 (votes, rank) bucket
+    uint8_t hits = 0;  // distinct demand epochs, retained even at Home::File
+    bool transient = false;
     uint64_t demand_epoch = 0;  // scored: the epoch of its last demand use (0 = never; place / seed / prefetch: 0)
     uint64_t lru_stamp = 0;     // scored: the recency list position (unique; larger = nearer the head)
     void* pf_done = nullptr;
@@ -668,6 +675,7 @@ class DgCore {
     bool in_hlist = false;      // three-tier: in the pinned homes' recency list (exactly the Host keys)
     uint32_t hprev = kNone, hnext = kNone;
     int32_t land = -1;          // Landing / Landed: its landing block (0 .. landing_blocks - 1)
+    bool rolling = false;  // hold across multipart boundaries until the target layer
     uint32_t land_age = 0;      // Landed: boundaries passed since it landed
     uint64_t keep_drop = 0;     // dg_bank_keep: tokens + 1 when dropped to its file for a kept read (0 = not)
     bool keep_mid = false;      // dg_bank_keep 2: a kept read, homed at the middle of the pinned list at its release
@@ -699,6 +707,9 @@ class DgCore {
   void* finish_deferred_front();             // the front's remaining parts, then record_deferred_front(false)
   void force_free_slot();
   int32_t take_bank_slot(uint32_t g);
+  bool hotpin() const { return c_.hotpin && c_.disk_tier && c_.scored && !c_.no_admit; }
+  uint32_t frequency(uint32_t k) const;
+  int32_t promote_block(uint32_t k);
   int32_t warm_block();
   int32_t keep_block();  // dg_bank_keep: a bank file miss's block (-1: a staging buffer)
   void write_entry(DgTransport::Stream s, uint32_t k, int32_t v);
@@ -760,7 +771,7 @@ class DgCore {
   int32_t land_block(int32_t l) const { return int32_t(c_.blocks + c_.disk_staging) + l; }
   static bool file_homed(Home h) { return h == Home::File || h == Home::Landing || h == Home::Landed; }
   bool advise_land(uint32_t g, uint32_t unit);
-  bool land(uint32_t k);
+  bool land(uint32_t k);  // false only under disk pressure (retry rolling advice)
   bool end_landing(size_t i);
   void end_landings(const std::function<bool(uint32_t)>& pick);  // the records whose key pick accepts, oldest first
   void poll_landings(size_t max = SIZE_MAX);  // the completed ones among the `max` oldest (never blocks)

@@ -323,7 +323,9 @@ class DeviceTransport final : public DgTransport {
   bool disk_idle() override {
     if (!pool) return false;
     const auto n = pool->counts();
-    return !n.queued && !n.landing_queued && n.running == n.landing_running;
+    // Even in whole-read mode leave a reader available for demand.
+    return !n.queued && !n.landing_queued && n.running == n.landing_running &&
+           n.landing_running + 1 < x_.disk_queue;
   }
   void* read_landing_begin(uint32_t key, int32_t block) override {
     if (!pool) return DgTransport::read_landing_begin(key, block);
@@ -991,6 +993,10 @@ class DeviceDgCtx final : public DgCtx {
     require(!in_token_, SS_E_INVALID, "ss_dg_winpf_set: between tokens only");
     core_->set_winpf(w);
   }
+  void landing_hint(uint32_t target, const uint32_t* ids, uint32_t n) override {
+    require(in_token_, SS_E_INVALID, "ss_dg_landing_hint: requires an active gated token");
+    svc_->landing_hint(target, ids, n);
+  }
   void window_hint(const int32_t* symbols, const float* weights, uint32_t rows) override {
     require(!in_token_, SS_E_INVALID, "ss_dg_window_hint: between tokens only (after ss_end, before ss_begin)");
     for (uint32_t r = 0; weights && r < rows; ++r)
@@ -1118,6 +1124,9 @@ class DeviceDgCtx final : public DgCtx {
     out->disk_carried = a.disk_carried;
     out->disk_carried_bytes = a.disk_carried_bytes;
     out->disk_stage_waits = a.disk_stage_waits;
+    out->cold_bypass = a.cold_bypass;
+    out->ram_promotions = a.ram_promotions;
+    out->hot_protected_skips = a.hot_protected_skips;
     out->disk_drops = a.disk_drops;
     out->disk_discards = a.disk_discards;
     out->inclusive_kept = a.inclusive_kept;
@@ -1351,6 +1360,9 @@ class DeviceDgCtx final : public DgCtx {
     d.disk_carried_bytes = a.disk_carried_bytes - b.disk_carried_bytes;
     d.disk_max_in_flight = a.disk_max_in_flight;  // a gauge
     d.disk_stage_waits = a.disk_stage_waits - b.disk_stage_waits;
+    d.cold_bypass = a.cold_bypass - b.cold_bypass;
+    d.ram_promotions = a.ram_promotions - b.ram_promotions;
+    d.hot_protected_skips = a.hot_protected_skips - b.hot_protected_skips;
     d.disk_drops = a.disk_drops - b.disk_drops;
     d.disk_discards = a.disk_discards - b.disk_discards;
     d.inclusive_kept = a.inclusive_kept - b.inclusive_kept;
@@ -1607,6 +1619,9 @@ class DeviceDgCtx final : public DgCtx {
     if (x_.disk_tier || x_.I) {  // three-tier (SS_DG_DISK_TIER): only when on, so the two-tier document is unchanged
       Json tt = Json::object();
       const std::pair<const char*, uint64_t> tf[] = {
+          {"cold_bypass", s.cold_bypass},
+          {"ram_promotions", s.ram_promotions},
+          {"hot_protected_skips", s.hot_protected_skips},
           {"disk_reads", s.disk_reads}, {"disk_read_bytes", s.disk_read_bytes}, {"disk_read_ns", s.disk_read_ns},
           {"disk_stage_waits", s.disk_stage_waits}, {"disk_drops", s.disk_drops}, {"disk_discards", s.disk_discards},
           {"inclusive_kept", s.inclusive_kept}, {"inclusive_drops", s.inclusive_drops},
@@ -2039,6 +2054,7 @@ class DeviceDgCtx final : public DgCtx {
     c.wb_on_d2h = o_.dg_wb_stream == 1;
     c.wb_layer_bytes = o_.dg_wb_layer_bytes;
     c.wb_max_outstanding = o_.dg_wb_max_outstanding;
+    c.hotpin = x_.hotpin;
     c.scored = x_.scored;  // scored eviction (dg_layout resolved and checked the weights)
     c.scored_auto = o_.policy == SS_POLICY_SCORED_AUTO;
     c.boundary_score = true;

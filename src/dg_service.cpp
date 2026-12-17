@@ -62,16 +62,43 @@ void DgService::start() {
   th_ = std::thread([this, seen] { run(seen); });
 }
 
+bool DgService::landing_hint(uint32_t target, const uint32_t* ids, uint32_t n) {
+  require(core_->has_landings() && target < core_->gated() && n && n <= kDgMaxIds && ids,
+          SS_E_INVALID, "device-gated: invalid landing hint or no landing blocks");
+  const uint32_t tail = tail_.load(std::memory_order_relaxed);
+  if (tail - head_.load(std::memory_order_acquire) > kHints - n) return false;
+  for (uint32_t i = 0; i < n; ++i) {
+    require(ids[i] < core_->units(target), SS_E_INVALID, "device-gated: landing unit out of range");
+    hints_[(tail + i) % kHints] = {target, ids[i]};
+  }
+  tail_.store(tail + n, std::memory_order_release);
+  return true;
+}
+
+// One unit per poll. Return to the export flag before issuing any more I/O.
+void DgService::pump_hint() {
+  const uint32_t head = head_.load(std::memory_order_relaxed);
+  if (head == tail_.load(std::memory_order_acquire)) return;
+  const Hint h = hints_[head % kHints];
+  if (h.target >= first_future_ && (lm_parts_ || run_[h.target]) &&
+      !core_->rolling_land(h.target, h.unit)) return;
+  head_.store(head + 1, std::memory_order_release);
+}
+
 void DgService::begin(uint32_t seq, const std::vector<uint8_t>* run) {
   require(!run || run->size() == run_next_.size(), SS_E_INVALID, "device-gated: the exported layers do not cover the gated layers");
   if (run) std::copy(run->begin(), run->end(), run_next_.begin());
   else std::fill(run_next_.begin(), run_next_.end(), uint8_t(1));
+  head_.store(tail_.load());
+  first_future_ = 1;
   lm_parts_ = 0;
   host_seq_.store(seq, std::memory_order_release);  // publishes run_next_ (the service reads it after this load)
 }
 
 void DgService::begin_layer(uint32_t seq, uint32_t g, uint32_t parts) {
   require(parts >= 1 && parts <= kDgMaxParts && g < core_->gated(), SS_E_INVALID, "device-gated: layer token shape");
+  head_.store(tail_.load());
+  first_future_ = g + 1;
   lm_g_ = g;
   lm_parts_ = parts;
   host_seq_.store(seq, std::memory_order_release);
@@ -125,6 +152,12 @@ void DgService::wait_word(const uint32_t* w, uint32_t seq, const char* what, uin
     // three-tier: prefetch reads in flight across calls get their copies enqueued as soon as they finished (landing
     // reads: landed)
     if ((spins & 63u) == 0 && (core_->reads_in_flight() || core_->landings_in_flight())) core_->poll_reads();
+    // A promised prediction can trail an already published demand export.
+    if ((spins & 63u) == 0 && head_.load(std::memory_order_relaxed) != tail_.load(std::memory_order_acquire)) {
+      uint32_t next = first_future_;
+      while (!lm_parts_ && next < run_.size() && !run_[next]) ++next;
+      if (lm_parts_ || next == run_.size() || dg_load_acquire(&m_.flag[next]) != seq) pump_hint();
+    }
     if ((spins & 4095u) == 0) {
       if (stop_.load(std::memory_order_acquire)) throw Stop{};
       if (clock_type::now() - start > cfg_.timeout)
@@ -145,6 +178,7 @@ void DgService::wait_began(uint32_t seq) {
     if (v == seq) return;
     if ((spins & 63u) == 0 && (core_->reads_in_flight() || core_->landings_in_flight()))
       core_->poll_reads();  // a window's prior reads (and landings)
+    if ((spins & 63u) == 0) pump_hint();
     if (int32_t(v - seq) > 0)
       fail(SS_E_BACKEND, "device-gated: sequence desync: a gated step began with seq " + std::to_string(v) +
                              " while serving token " + std::to_string(seq) +
@@ -212,7 +246,7 @@ void DgService::run(uint32_t seen) {
 
 // A layer token: gated layer g only, `parts` exports in order, each with its own record, flag and ready word. Each
 // part: validate, demand (its misses fetched, its ready signalled), use (recency, stats); the write-back slice after
-// a part while the next part has not exported yet. No prediction and no scored history / ranking.
+// a part while the next part has not exported yet. Host hints use the same queue as full tokens.
 void DgService::serve_layer_token(uint32_t seq, uint32_t g, uint32_t parts) {
   std::fill(run_.begin(), run_.end(), uint8_t(0));
   run_[g] = 1;  // the token exports gated layer g only (through its part words)
@@ -264,6 +298,9 @@ void DgService::serve_layer_token(uint32_t seq, uint32_t g, uint32_t parts) {
     for (auto& x : tl_) x = DgLayerTimeline{};
     tl_[g] = t;
   }
+  // The final part may be the only part. Continue accepting advice while
+  // its GPU work runs, until the layer end kernel publishes completion.
+  if (core_->has_landings()) wait_word(m_.done, seq, "layer completion", g, false);
 }
 
 void DgService::serve_token(uint32_t seq) {
@@ -290,6 +327,7 @@ void DgService::serve_token(uint32_t seq) {
     const uint32_t nx = next_run(g);
     DgLayerTimeline t;
     wait_word(&m_.flag[g], seq, "export flag", g, true, last_flag_[g]);
+    first_future_ = g + 1;
     last_flag_[g] = seq;
     const auto t_seen = clock_type::now();
     t.seen_us = us_since(t_prev, t_seen);

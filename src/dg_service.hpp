@@ -47,6 +47,8 @@ class DgService {
   // terminal word for seq. run (G flags, NULL = every gated layer): the gated layers the step exports. The service
   // waits for, validates and serves exactly those, in order; a layer not exported is never waited for (no flag, no
   // prediction for it, no ready), and the core treats it as unused this token (DgCore::begin_token).
+  // Single engine-thread producer, service-thread consumer. No core mutation on submission.
+  bool landing_hint(uint32_t target, const uint32_t* ids, uint32_t n);
   void begin(uint32_t seq, const std::vector<uint8_t>* run = nullptr);
   // Engine thread: hands layer token `seq` (gated layer g, `parts` part exports) to the service (release).
   void begin_layer(uint32_t seq, uint32_t g, uint32_t parts);
@@ -74,6 +76,12 @@ class DgService {
   // Waits until *w == seq (acquire); the deadline and the stop request end the wait. strict (the export flag, written
   // by every token that exports the layer): any value other than `last` (the last token that exported it) or seq is a
   // desync. The prediction flag is written only on tokens that predict, so it may hold any older token.
+  struct Hint { uint32_t target, unit; };
+  static constexpr uint32_t kHints = 4 * kDgMaxIds;
+  Hint hints_[kHints];
+  std::atomic<uint32_t> head_{0}, tail_{0};
+  uint32_t first_future_ = 1;
+  void pump_hint();
   void wait_word(const uint32_t* w, uint32_t seq, const char* what, uint32_t g, bool strict, uint32_t last = 0);
   void wait_began(uint32_t seq);
   void publish(State s, uint32_t seq);
