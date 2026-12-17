@@ -16,6 +16,17 @@
 
 namespace ts {
 
+// The resolved policy travels from layout to the core as a single value.
+struct DgScoring {
+  bool enabled, hysteresis;
+  DgScoring(bool on = false, bool guard = false) : enabled(on), hysteresis(guard) {}
+  operator bool() const { return enabled; }
+};
+
+inline bool scored_admission(double candidate, double victim, uint64_t previous, uint64_t now) {
+  return previous && previous < now && now - previous < 128 && candidate > 1.25 * victim;
+}
+
 constexpr uint32_t kDgScoreWindow = 16;      // unions in the frequency ring
 constexpr uint32_t kDgScoreMaxUnits = 65536;  // units per gated layer (the integer bounds follow from it)
 

@@ -173,7 +173,7 @@ void Ctx::init() {
     for (int u = 0; u < l.n_units; ++u)
       if (resident_tier(plan_.tier[size_t(gidx(int(L), u))])) ++planned;
     int cap = l.streamable ? std::min(l.n_units, planned + int(plan_.dynamic_slots_per_layer)) : l.n_units;
-    s.rs = std::make_unique<ResidentSet>(l.n_units, cap, o_.policy, o_.score_window);
+    s.rs = std::make_unique<ResidentSet>(l.n_units, cap, o_.policy, o_.score_window, o_.score_hysteresis != 0);
     if (cap) s.pool = be_->alloc_device(size_t(uint64_t(cap) * d_.unit_stride(int(L))));
     for (int v = 0; v < 2; ++v) {
       s.table_host[v] = static_cast<uint64_t*>(be_->alloc_pinned(sizeof(uint64_t) * size_t(l.n_units)));

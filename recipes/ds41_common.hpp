@@ -8,6 +8,55 @@ constexpr uint64_t GiB = 1ull << 30;
 
 constexpr uint32_t layers = 40, experts = 384, keys = layers * experts;
 
+struct Limits {
+  uint64_t vram_total_bytes = 0, ram_total_bytes = 0;
+  uint64_t max_pinned_bytes = TS_BUDGET_AUTO;
+  uint64_t vram_margin_bytes = 2 * GiB, ram_margin_bytes = 0;
+  // Empty restores global ranking. Otherwise one positive relative weight per layer.
+  std::vector<uint32_t> weights = [] {
+    std::vector<uint32_t> w(layers);
+    for (unsigned l = 0; l < layers; ++l)
+      w[l] = l < 2 ? 165 : l < 15 ? 130 : l < 38 ? 100 : 115;
+    return w;
+  }();
+};
+
+inline uint64_t capped(uint64_t available, uint64_t total) {
+  return total ? std::min(available, total) : available;
+}
+
+// Apportion each tier independently by highest averages. Full layers leave
+// the competition, and rank within a layer always follows the supplied prior.
+inline ts_status assign(const std::vector<uint32_t>& hot, const std::vector<uint32_t>& weights,
+                        size_t resident, size_t pinned, std::vector<uint8_t>& tiers) {
+  if (resident > keys || pinned > keys - resident) return TS_E_INVALID;
+  if (weights.empty()) {
+    for (size_t i = 0; i < resident + pinned; ++i)
+      tiers[hot[i]] = uint8_t(i < resident ? TS_TIER_RESIDENT : TS_TIER_PINNED);
+    return TS_OK;
+  }
+  if (weights.size() != layers || std::find(weights.begin(), weights.end(), 0u) != weights.end())
+    return TS_E_INVALID;
+  std::vector<uint32_t> ranked[layers];
+  for (auto k : hot) ranked[k / experts].push_back(k);
+  uint32_t used[layers]{};
+  auto fill = [&](size_t count, uint8_t tier) {
+    uint32_t quota[layers]{};
+    for (size_t i = 0; i < count; ++i) {
+      unsigned best = layers;
+      for (unsigned l = 0; l < layers; ++l)
+        if (used[l] < experts && (best == layers ||
+            uint64_t(weights[l]) * (quota[best] + 1) > uint64_t(weights[best]) * (quota[l] + 1)))
+          best = l;
+      ++quota[best];
+      tiers[ranked[best][used[best]++]] = tier;
+    }
+  };
+  fill(resident, TS_TIER_RESIDENT);
+  fill(pinned, TS_TIER_PINNED);
+  return TS_OK;
+}
+
 inline ts_status prepare(const ts_desc* d, const std::vector<uint32_t>& hot, uint32_t max_rows,
                          ts_budget& b, ts_options& o, ts_plan** result, std::vector<uint8_t>& tiers) {
   if (!result) return TS_E_INVALID;

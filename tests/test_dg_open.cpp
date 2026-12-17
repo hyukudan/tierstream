@@ -636,12 +636,14 @@ TEST(dg_landing_abi_cpu) {
   static_assert(offsetof(ss_options, dg_landing_chunk) == offsetof(ss_options, reserved10) + 4, "appended");
   static_assert(offsetof(ss_options, dg_bank_keep) == offsetof(ss_options, reserved11) + 4, "appended");
   static_assert(offsetof(ss_options, dg_disk_queue_adapt) == offsetof(ss_options, reserved12) + 4, "appended");
-  static_assert(sizeof(ss_options) == offsetof(ss_options, reserved13) + 4, "the struct's end");
+  static_assert(offsetof(ss_options, score_hysteresis) == offsetof(ss_options, reserved13) + 4, "appended");
+  static_assert(sizeof(ss_options) == offsetof(ss_options, reserved14) + 4, "the struct's end");
   ss_options o;
   ss_options_defaults(&o);
   CHECK_EQ(o.dg_landing_blocks + o.dg_landing_max_queued + o.dg_landing_ttl + o.dg_landing_chunk, 0u);
   CHECK_EQ(o.dg_bank_keep, 0u);
   CHECK_EQ(o.dg_disk_queue_adapt, 0u);
+  CHECK_EQ(o.score_hysteresis, 0u);
   expect(try_open(
              m,
              [&](B&, O& o, T& t) {
@@ -657,6 +659,26 @@ TEST(dg_landing_abi_cpu) {
 #ifndef SS_DG_LANDING_YIELD
 #error "SS_DG_LANDING_YIELD"
 #endif
+}
+
+TEST(ds41_layer_quotas) {
+  std::vector<uint32_t> hot(ds41::keys);
+  for (uint32_t k = 0; k < hot.size(); ++k) hot[k] = ds41::keys - 1 - k;
+  std::vector<uint8_t> tiers(ds41::keys, TS_TIER_DISK);
+  ds41::Limits limits;
+  CHECK_OK(ds41::assign(hot, limits.weights, 4280, 5800, tiers));
+  CHECK_EQ(std::count(tiers.begin(), tiers.end(), TS_TIER_RESIDENT), 4280);
+  CHECK_EQ(std::count(tiers.begin(), tiers.end(), TS_TIER_PINNED), 5800);
+  for (auto tier : {TS_TIER_RESIDENT, TS_TIER_PINNED}) {
+    auto count = [&](int l) {
+      auto start = tiers.begin() + l * ds41::experts;
+      return std::count(start, start + ds41::experts, tier);
+    };
+    CHECK(count(0) > count(2) && count(2) > count(39) && count(39) > count(15));
+  }
+  CHECK(tiers[383] == TS_TIER_RESIDENT && tiers[0] == TS_TIER_DISK);
+  CHECK_OK(ds41::assign(hot, limits.weights, 12000, 3360, tiers));
+  CHECK_EQ(std::count(tiers.begin(), tiers.end(), TS_TIER_PINNED), 3360);
 }
 
 TEST(dg_ds41_rtx6000_profile) {
@@ -693,22 +715,42 @@ TEST(dg_ds41_rtx6000_profile) {
     k.p = nullptr;
     CHECK(ds41::plan(k.d, 90 * GiB, 128 * GiB, hot, k.b, k.o, &k.p, 11) == SS_E_INVALID);
     CHECK_OK(ds41::plan(k.d, 90 * GiB, 128 * GiB, hot, k.b, k.o, &k.p, 6));
-    CHECK_EQ(k.b.host_pinned_bytes, 68 * GiB);
+    CHECK_EQ(k.b.host_pinned_bytes, 110 * GiB);
     CHECK_EQ(k.o.dg_disk_queue, SS_DG_DISK_QUEUE_AUTO);
     CHECK_EQ(k.o.dg_max_ids, 36u);
     CHECK_EQ(k.b.ring_slots, 73u);
     ss_plan_free(k.p);
     k.p = nullptr;
-    const std::string limits = R"({"schema":"strix/device-profile-v1","class":"rtx-pro-6000-blackwell",)"
+    const std::string profile_json = R"({"schema":"strix/device-profile-v1","class":"rtx-pro-6000-blackwell",)"
                                R"("limits":{"max_pinned_bytes":34359738368}})";
     ts_devprof* profile = nullptr;
-    CHECK_OK(ts_devprof_from_json(limits.data(), limits.size(), &profile));
+    CHECK_OK(ts_devprof_from_json(profile_json.data(), profile_json.size(), &profile));
     CHECK_OK(ds41::plan(k.d, 90 * GiB, 128 * GiB, hot, k.b, k.o, &k.p, 6, profile));
     CHECK_EQ(k.b.host_pinned_bytes, 32 * GiB);
+    ss_plan_free(k.p);
+    k.p = nullptr;
+    ds41::Limits limits;
+    limits.vram_total_bytes = 61 * GiB;
+    limits.ram_total_bytes = 50 * GiB;
+    limits.max_pinned_bytes = 42 * GiB;
+    limits.vram_margin_bytes = 4 * GiB;
+    limits.ram_margin_bytes = 9 * GiB;
+    CHECK_OK(ds41::plan(k.d, 90 * GiB, 128 * GiB, hot, k.b, k.o, &k.p, 1, profile, limits));
+    CHECK_EQ(k.b.device_bytes, 61 * GiB);
+    CHECK_EQ(k.b.host_pinned_bytes, 41 * GiB);
+    CHECK(k.b.margin_gib == 4 && k.o.score_hysteresis && k.o.dg_inclusive_blocks);
     ts_devprof_free(profile);
     ss_plan_free(k.p);
     k.p = nullptr;
     CHECK(ds41::plan_strix(k.d, 128 * GiB, hot, k.b, k.o, &k.p, 0) == SS_E_INVALID);
+    limits.max_pinned_bytes = 0;
+    CHECK(ds41::plan_strix(k.d, 128 * GiB, hot, k.b, k.o, &k.p, 6, limits) == SS_E_CAPACITY);
+    limits.max_pinned_bytes = GiB;
+    CHECK_OK(ds41::plan_strix(k.d, 128 * GiB, hot, k.b, k.o, &k.p, 6, limits));
+    CHECK_EQ(k.b.device_bytes, 41 * GiB);
+    CHECK(k.b.margin_gib == 4 && k.o.score_hysteresis);
+    ss_plan_free(k.p);
+    k.p = nullptr;
     CHECK_OK(ds41::plan_strix(k.d, 128 * GiB, hot, k.b, k.o, &k.p, 6));
     CHECK(k.o.backend == SS_BACKEND_HIP && k.b.tier_mode == SS_TIER_MODE_INCLUSIVE);
     CHECK(k.o.policy == SS_POLICY_SCORED && k.o.dg_disk_prefetch && k.o.dg_disk_tier);
@@ -727,8 +769,8 @@ TEST(dg_ds41_rtx6000_profile) {
     if (!k.p) continue;
     ss_plan_totals t{};
     ss_plan_get_totals(k.p, &t);
-    CHECK_EQ(t.n_resident, (76 * GiB - (1ull << 20)) / bytes - 93);
-    CHECK(t.n_pinned && t.n_disk && t.peak_device_bytes <= 76 * GiB);
+    CHECK_EQ(t.n_resident, (88 * GiB - (1ull << 20)) / bytes - 93);
+    CHECK(t.n_pinned && t.n_disk && t.peak_device_bytes <= 88 * GiB);
     CHECK(ss_plan_unit_tier(k.p, 39, 383) == SS_TIER_RESIDENT);
     CHECK(ss_plan_unit_tier(k.p, 0, 0) == SS_TIER_DISK);
     CHECK(k.o.backend == SS_BACKEND_CUDA);

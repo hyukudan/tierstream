@@ -312,6 +312,8 @@ DgLayout dg_layout(const Desc& d, const Plan& p, const ss_options& o) {
   uint32_t ring_slots = 0;
   for (const RingClass& rc : p.rings)
     if (rc.stride == stride) ring_slots = rc.slots;
+  if (o.score_hysteresis && uint64_t(ring_slots) < 2ull * x.B + 1)
+    refuse(SS_E_CAPACITY, "score_hysteresis requires a full demand bank per parity");
   if (o.dg_no_admit && uint64_t(ring_slots) < 2ull * x.B + 1)  // (the same slots: named for the miss path)
     refuse(SS_E_CAPACITY, "dg_no_admit serves every miss through a bank slot: it needs " + std::to_string(2 * x.B) +
                               " bank slots (2 banks x dg_max_ids " + std::to_string(x.B) + ") + the guard, the plan "
@@ -353,7 +355,7 @@ DgLayout dg_layout(const Desc& d, const Plan& p, const ss_options& o) {
   // Scored eviction: the weights, the per-layer bound and the table size (checked), the profile (every rule of its
   // format; the context loads it before the service starts).
   if (o.policy == SS_POLICY_SCORED || o.policy == SS_POLICY_SCORED_AUTO) {
-    x.scored = true;
+    x.scored = DgScoring(true, o.score_hysteresis != 0);
     if (o.dg_score_w_trans || o.dg_score_w_freq || o.dg_score_w_recency) {
       if (o.dg_score_w_trans > 1000 || o.dg_score_w_freq > 1000 || o.dg_score_w_recency > 1000 ||
           o.dg_score_w_trans + o.dg_score_w_freq + o.dg_score_w_recency != 1000)

@@ -178,6 +178,7 @@ void clear_reserved(ss_options& o) {
   o.reserved5 = 0;
   o.reserved6 = 0;
   o.reserved7 = 0;
+  o.reserved14 = 0;
 }
 void clear_reserved(ss_mfile_options&) {}
 void clear_reserved(ss_budget_in& b) { b.reserved0 = 0; }
@@ -428,6 +429,7 @@ ss_status ss_open(const ss_desc* d, const ss_budget* budget, const ss_plan* plan
     need(d && budget && out, "ss_open: null argument");
     need(!plan || plan->desc == d, "ss_open: plan was made from another descriptor");
     ss_options o = versioned(opt, options_defaults, "ss_open options");
+    ts::require(o.score_hysteresis <= 1, SS_E_INVALID, "score_hysteresis must be 0 or 1");
     need(o.drive_readers >= 1 && o.drive_readers <= 32, "drive_readers must be in 1..32");
     need(o.weight_verify == SS_MFILE_VERIFY_CACHED || o.weight_verify == SS_MFILE_VERIFY_ALWAYS,
          "weight_verify must be cached or always");

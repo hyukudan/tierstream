@@ -264,6 +264,10 @@ bool caps_plan(const ss_budget_in& in, ss_budget_out& out, const DgHostBytes& li
   // under a RAM cap the clean copies only take what the capped room leaves (without the file tier an explicit RAM
   // request is not clamped to the room above, and the copies would otherwise fill the request past the cap)
   if (in.ram_total_bytes) left = std::min(left, room > used ? room - used : 0);
+  if (in.max_pinned_bytes != kAuto) {
+    const uint64_t pin_units = units_of(room_pin);
+    left = std::min(left, pin_units > used ? pin_units - used : 0);
+  }
   uint64_t inc = in.inclusive_bytes == kAuto ? units_of(in.inclusive_auto_cap_bytes) : units_of(in.inclusive_bytes);
   if (inc > left) inc = left;
   if (spares == 0) inc = 0;  // the library keeps at least one spare block for write-backs
@@ -277,6 +281,10 @@ bool caps_plan(const ss_budget_in& in, ss_budget_out& out, const DgHostBytes& li
   out.host_planned_bytes = add_sat(out.host_fixed_bytes, blocks);
   out.need_host_bytes = add_sat(add_sat(add_sat(blocks, extra), in.host_margin_bytes), lfix);
   out.pinned_peak_bytes = add_sat(add_sat(add_sat(blocks, extra), pin.sum), lpin);
+  // Saturating room arithmetic alone cannot reject oversized fixed charges or
+  // a mandatory two-tier placement that bypasses the file-tier clamp.
+  if (!out.refused && in.max_pinned_bytes != kAuto && out.pinned_peak_bytes > in.max_pinned_bytes)
+    set_refuse(out, "pinned peak exceeds max_pinned_bytes");
   if (in.dg_gated_layers) {
     out.lib_mapped_bytes = lib.mapped;
     out.lib_bounce_bytes = lib.bounce_total();

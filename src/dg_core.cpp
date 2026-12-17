@@ -90,8 +90,8 @@ DgCore::DgCore(const DgConfig& cfg, DgTransport* t) : c_(cfg), t_(t) {
           "device-gated: the inclusive share must leave a block for write-backs");
   if (c_.disk_tier) stage_ev_.assign(c_.disk_staging, nullptr);
   // dg_no_admit: every distinct miss of a layer takes a bank slot (an export holds at most max_ids ids)
-  require(!c_.no_admit || c_.bank_slots >= c_.max_ids, SS_E_CAPACITY,
-          "device-gated: dg_no_admit serves every miss through a bank slot: it needs " + std::to_string(c_.max_ids) +
+  require(!(c_.no_admit || c_.scored.hysteresis) || c_.bank_slots >= c_.max_ids, SS_E_CAPACITY,
+          "device-gated: transient admission needs " + std::to_string(c_.max_ids) +
               " bank slots per bank (dg_max_ids, two banks), " + std::to_string(c_.bank_slots) + " configured");
   rs_.assign(keys_, 0.0);
   rhits_.assign(keys_, 0);
@@ -239,6 +239,19 @@ bool DgCore::drop_host_lru(const std::vector<uint8_t>* skip, bool count) {
 // file, disk_drops); -1 (staged as before) when off, with dg_no_admit (homes never change there) or with neither.
 int32_t DgCore::keep_block() {
   if (!c_.bank_keep || !c_.disk_tier || c_.no_admit) return -1;
+  // A retained disk read can reuse a redundant warm copy before displacing
+  // a unique host home. Only settled Device entries own such copies.
+  if (free_blocks_.empty() && backed_ && c_.scored && c_.scored.hysteresis) {
+    for (uint32_t k = tail_; k != kNone; k = e_[k].prev) {
+      auto& x = e_[k];
+      if (!x.backed) continue;
+      const int32_t block = x.block;
+      x.block = -1;
+      x.backed = false;
+      --backed_;
+      return block;
+    }
+  }
   if (free_blocks_.empty()) {
     const uint32_t d = htail_;
     if (!drop_host_lru()) return -1;
@@ -1226,9 +1239,17 @@ bool DgCore::fetch_impl(uint32_t g, uint32_t unit, bool prefetch, bool budgeted)
   // a prefetch keeps the reserve free; dg_pf_strict_admit: the spare target too (the demand misses' spares)
   const size_t reserve =
       prefetch ? (c_.pf_strict ? std::max<size_t>(c_.prefetch_reserve, c_.spare_target) : c_.prefetch_reserve) : 0u;
-  if (c_.no_admit) {  // a demand (prefetches return above): a bank slot, released at the boundary, its home unchanged
+  // Fetch precedes serve_use, so demand_epoch is the previous distinct
+  // token. One-offs go straight to the bank. Repeat demands compete at
+  // the boundary, when all layers' scores and the keep list are final.
+  const bool guard = c_.scored && c_.scored.hysteresis && lm_g_ == kNone;
+  const bool pressure = free_slots_.size() <= c_.spare_target;
+  if (guard && pressure && prefetch) return false;
+  const bool transient = c_.no_admit || (guard && pressure &&
+      (!x.demand_epoch || epoch_ - x.demand_epoch >= 128));
+  if (transient) {  // a demand (prefetches return above): a bank slot, released at the boundary, its home unchanged
     slot = take_bank_slot(g);
-    if (slot < 0) fail(SS_E_BACKEND, "device-gated: dg_no_admit: no bank slot for a miss of gated layer " +
+    if (slot < 0) fail(SS_E_BACKEND, "device-gated: no bank slot for a miss of gated layer " +
                                          std::to_string(g) + " (more distinct misses than dg_max_ids)");
     bank = true;
   } else if (free_slots_.size() <= reserve || (pressure_ && !prefetch)) {
@@ -1283,7 +1304,8 @@ bool DgCore::fetch_impl(uint32_t g, uint32_t unit, bool prefetch, bool budgeted)
         }
         if (pending_.size() >= depth) drain_pending(pending_.size() + 1 - depth);
       }
-      stage = bank ? keep_block() : -1;  // dg_bank_keep: into its RAM home (no staging buffer), else staged
+      const bool warm = !guard || (x.demand_epoch && epoch_ - x.demand_epoch < 512);
+      stage = bank && warm ? keep_block() : -1;  // dg_bank_keep: into its RAM home (no staging buffer), else staged
       if (stage < 0) stage = take_stage();
       const auto t0 = std::chrono::steady_clock::now();
       h = t_->read_slot_begin(k, stage, slot);
@@ -1670,6 +1692,29 @@ void DgCore::end_token(const std::vector<uint32_t>& keep, uint32_t rows) {
       if (k < keys_) keep_mask[k] = 1;
   }
   auto kept = [&](uint32_t k) { return !keep_mask.empty() && keep_mask[k] && mut_ != kIgnoreKeep; };
+  // Reject marginal promotions while their original block or file is
+  // still valid. Each rejected demand returns one spare without D2H.
+  // Rank globally so multiple candidates cannot claim the same victim.
+  if (c_.scored && c_.scored.hysteresis && lm_g_ == kNone && !coming_.empty() &&
+      (!c_.scored_auto || rows > 1)) {
+    const size_t available = free_slots_.size() + pending_writebacks();
+    if (available < c_.spare_target) {
+      auto eligible = [&](uint32_t k) {
+        const auto& x = e_[k];
+        return (x.home == Home::Device || x.home == Home::Coming) && !x.wb_pending && !kept(k);
+      };
+      select_scored(c_.spare_target - available, eligible, false, true);
+      for (const auto& cd : select_heap_) {
+        auto& x = e_[cd.key];
+        if (x.home != Home::Coming || x.via_prefetch) continue;
+        free_slots_.push_back(x.slot);
+        to_lower(cd.key);
+        set_entry(cd.key, -1);
+        unlink(cd.key);
+        --on_device_;
+      }
+    }
+  }
   // an unused prefetch reverts in a winpf hinted window (revert_unused), or at every boundary (dg_pf_revert_unused)
   const bool revert = (wp_.enable && wp_.revert_unused && hinted) || c_.pf_revert;
   for (uint32_t k : coming_) {  // admitted: device homes now, their source blocks are free
@@ -2017,8 +2062,19 @@ void DgCore::rank_layer(uint32_t g) {
 // The bounded selection (the boundary's, and make_resident's under scoring): the `need` smallest eligible candidates of
 // every gated layer by the public total order, ascending in select_heap_. The same victims as the per-layer lists +
 // merge: a layer's candidates are scored from its current union, epochs and stamps.
-void DgCore::select_scored(size_t need, const std::function<bool(uint32_t)>& eligible, bool count) {
-  auto less = [this](const ScoreCand& a, const ScoreCand& b) { return cand_less(a, b); };
+void DgCore::select_scored(size_t need, const std::function<bool(uint32_t)>& eligible, bool count,
+                           bool admission) {
+  auto less = [this, admission](const ScoreCand& a, const ScoreCand& b) {
+    if (admission) {
+      const bool incoming_a = e_[a.key].home == Home::Coming;
+      const bool incoming_b = e_[b.key].home == Home::Coming;
+      if (incoming_a != incoming_b) {
+        // Scores fit in 33 bits. Exact 5:4 comparison, ties stay resident.
+        return incoming_a ? 4 * a.s <= 5 * b.s : 5 * a.s < 4 * b.s;
+      }
+    }
+    return cand_less(a, b);
+  };
   select_heap_.clear();
   for (uint32_t g = 0; need && g < gated(); ++g) {
     uint64_t D = 0;
@@ -2027,7 +2083,7 @@ void DgCore::select_scored(size_t need, const std::function<bool(uint32_t)>& eli
     for (uint32_t u = 0; u < units(g); ++u) {
       if (!eligible(base_[g] + u)) continue;
       if (count) ++st_.score_candidates;
-      const ScoreCand cd = score_candidate(g, u, D, select_heap_.size() == need ? &select_heap_.front() : nullptr);
+      const ScoreCand cd = score_candidate(g, u, D, !admission && select_heap_.size() == need ? &select_heap_.front() : nullptr);
       if (select_heap_.size() < need) {
         select_heap_.push_back(cd);
         std::push_heap(select_heap_.begin(), select_heap_.end(), less);
@@ -2062,7 +2118,7 @@ void DgCore::set_policy(uint32_t policy) {
   require(!policy || !sc_.empty(), SS_E_INVALID, "device-gated: scoring must be provisioned at open");
   drain();
   collect();
-  c_.scored = policy != 0;
+  c_.scored.enabled = policy != 0;
   c_.scored_auto = policy == 2;
   reset_score();
   for (Entry& x : e_) x.demand_epoch = x.lru_stamp = 0;

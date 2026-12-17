@@ -23,7 +23,7 @@ struct Admission {
 class ResidentSet {
  public:
   // capacity: persistent slots of this layer; n_units: units of the layer.
-  ResidentSet(int n_units, int capacity, ss_policy policy, uint32_t window);
+  ResidentSet(int n_units, int capacity, ss_policy policy, uint32_t window, bool hysteresis = false);
 
   int capacity() const { return int(unit_in_.size()); }
   int slot(int unit) const { return slot_of_[size_t(unit)]; }
@@ -55,6 +55,7 @@ class ResidentSet {
   int n_units_;
   ss_policy policy_;
   uint32_t window_;
+  bool hysteresis_;
   std::vector<int32_t> slot_of_;   // unit -> slot or -1
   std::vector<int32_t> unit_in_;   // slot -> unit or -1
   std::vector<char> pinned_;       // slot -> pinned

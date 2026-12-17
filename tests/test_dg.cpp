@@ -75,12 +75,15 @@ class Scripted final : public DgTransport {
   }
   void d2d(int32_t src, int32_t dst) override { fault("d2d"); push(kDem, {D2D, src, dst}); sync(kDem); }
   void h2h(int32_t src, int32_t dst) override { fault("h2h"); push(kDem, {H2H, src, dst}); sync(kDem); }
+  unsigned d2h_calls = 0;
   void d2h(int32_t slot, int32_t block) override {
+    ++d2h_calls;
     kind_fault(kFD2H);
     if (move_faults_) fault("d2h");
     push(kD2h, {D2H, slot, block});
   }
   void d2h_part(Stream s, int32_t slot, int32_t block, uint32_t part) override {
+    ++d2h_calls;
     if (part >= parts_) v_->set("a write-back part out of range");
     fault("d2h_part");
     Op o{D2HPart, slot, block};
@@ -3834,6 +3837,71 @@ TEST(dg_three_tier_demand_only) {
   core.end_token({});
   core.check();
   CHECK(core.home(25) == DgCore::Home::Device && core.block_of(25) == -1);
+  t.drain_all();
+  CHECK(v.what.empty());
+}
+
+TEST(dg_scored_repeat_below_threshold) {
+  Violation v;
+  Scripted t(3, 4, 3, 2, 5, &v);
+  DgConfig c;
+  c.n_units = {3};
+  c.persistent_slots = 2;
+  c.spare_target = c.max_ids = c.bank_slots = 1;
+  c.blocks = 3;
+  c.scored = ts::DgScoring(true, true);
+  c.boundary_score = true;
+  c.w_freq = 1000;
+  c.w_trans = c.w_rec = 0;
+  DgCore core(c, &t);
+  core.place({0});
+  for (uint32_t seq = 1; seq <= 4; ++seq) {
+    const uint32_t id = seq <= 2 ? 0u : 1u;
+    core.begin_token(seq);
+    core.serve(0, &id, 1, id);
+    core.score_layer(0);
+    core.end_token({});
+    core.check();
+  }
+  CHECK(core.home(0) == DgCore::Home::Device && core.home(1) == DgCore::Home::Host);
+  CHECK_EQ(t.d2h_calls, 0u);
+  t.drain_all();
+  CHECK(v.what.empty());
+}
+
+TEST(dg_dual_clean_and_hysteresis) {
+  Violation v;
+  Scripted t(3, 4, 3, 2, 5, &v);
+  DgConfig c;
+  c.n_units = {3};
+  c.persistent_slots = 2;
+  c.spare_target = c.max_ids = c.bank_slots = c.inclusive = 1;
+  c.blocks = 3;
+  c.scored = ts::DgScoring(true, true);
+  DgCore core(c, &t);
+  core.place({0});
+  const auto block = core.block_of(1);
+  const uint32_t id = 1;
+  for (uint32_t seq = 1; seq <= 2; ++seq) {
+    core.begin_token(seq);
+    core.serve(0, &id, 1, 1);
+    core.score_layer(0);
+    core.end_token({});
+    core.check();
+    CHECK(core.home(1) == (seq == 1 ? DgCore::Home::Host : DgCore::Home::Device));
+    CHECK_EQ(core.block_of(1), block);
+  }
+  CHECK_EQ(core.stats().inclusive_kept, 1u);
+  const auto before = t.d2h_calls;
+  core.set_spare_target(2);
+  core.begin_token(3);
+  core.serve(0, &id, 1, 0);
+  core.score_layer(0);
+  core.end_token({});
+  core.check();
+  CHECK_EQ(core.stats().inclusive_drops, 1u);
+  CHECK_EQ(t.d2h_calls, before);
+  CHECK(core.home(1) == DgCore::Home::Host && core.block_of(1) == block);
   t.drain_all();
   CHECK(v.what.empty());
 }

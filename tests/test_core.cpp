@@ -1,4 +1,5 @@
 // CPU tests of the host-only pieces: JSON, xxh64, descriptor validation, planner, resident set, lookahead select.
+#include "dg_score.hpp"
 #include <algorithm>
 #include <cstddef>
 #include <cstring>
@@ -213,6 +214,17 @@ TEST(resident_set_lru) {
   a = b.admit({1}, busy, true);
   CHECK_EQ(a.transient.size(), size_t(1));
   CHECK(b.slot(0) >= 0);
+}
+
+TEST(scored_hysteresis) {
+  ResidentSet rs(4, 1, SS_POLICY_SCORED, 16, true);
+  rs.place(0, false);
+  CHECK(rs.admit({1, 1}, {}, true).transient == std::vector<int32_t>{1});
+  rs.observe({1}, {1});
+  CHECK(rs.admit({1}, {}, true).evicted == std::vector<int32_t>{0});
+  CHECK(!ts::scored_admission(125, 100, 1, 2));
+  CHECK(ts::scored_admission(126, 100, 1, 128));
+  CHECK(!ts::scored_admission(126, 100, 1, 129));
 }
 
 TEST(resident_set_scored) {

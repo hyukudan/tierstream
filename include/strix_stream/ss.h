@@ -442,6 +442,11 @@ typedef struct ss_options {
    * calibration. */
   uint32_t dg_disk_queue_adapt;
   uint32_t reserved13; /* explicit padding (never read) */
+  /* Opt-in SCORED admission. Require a second demand within 128 steps and
+   * a score strictly above 1.25 times the victim's. Device decode requires
+   * a full demand bank. Zero preserves legacy admission. */
+  uint32_t score_hysteresis;
+  uint32_t reserved14;
 } ss_options;
 
 typedef enum ss_forward_mode { SS_FORWARD_HOST = 0, SS_FORWARD_DEVICE_GATED = 1 } ss_forward_mode;

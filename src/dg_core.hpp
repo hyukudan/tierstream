@@ -10,6 +10,8 @@
 
 #include <atomic>
 #include <cstdint>
+
+#include "dg_score.hpp"
 #include <deque>
 #include <functional>
 #include <string>
@@ -155,7 +157,7 @@ struct DgConfig {
   uint64_t wb_max_outstanding = 0;
   // Scored eviction (SS_POLICY_SCORED, docs/design.md §3.8): the boundary's victims in score order instead of the
   // recency tail. Integer weights out of 1000 (sum 1000); max_ids = the most ids one export can hold (the unions).
-  bool scored = false;
+  DgScoring scored;
   bool scored_auto = false;
   bool boundary_score = false;  // context: bounded selection of eligible keys; false keeps the public reference
   uint32_t w_trans = 700, w_freq = 200, w_rec = 100;
@@ -659,7 +661,7 @@ class DgCore {
     uint64_t demand_epoch = 0;  // scored: the epoch of its last demand use (0 = never; place / seed / prefetch: 0)
     uint64_t lru_stamp = 0;     // scored: the recency list position (unique; larger = nearer the head)
     void* pf_done = nullptr;
-    bool backed = false;        // Device with a clean copy in `block` (inclusive share)
+    bool backed = false;        // STATE_DUAL_CLEAN: immutable Device also owns its valid Warm block
     bool in_hlist = false;      // three-tier: in the pinned homes' recency list (exactly the Host keys)
     uint32_t hprev = kNone, hnext = kNone;
     int32_t land = -1;          // Landing / Landed: its landing block (0 .. landing_blocks - 1)
@@ -766,7 +768,8 @@ class DgCore {
   void score_history(uint32_t g);           // scored: serve_use's history update of layer g (union saved first)
   void rank_layer(uint32_t g);              // scored: score_layer's ranking (the public reference lists)
   // scored: the bounded selection of the `need` smallest eligible candidates of every layer, ascending, in select_heap_
-  void select_scored(size_t need, const std::function<bool(uint32_t)>& eligible, bool count);
+  void select_scored(size_t need, const std::function<bool(uint32_t)>& eligible, bool count,
+                     bool admission = false);
   void reset_score();                       // scored: the open state of every table (reset_open)
   ScoreCand score_candidate(uint32_t g, uint32_t u, uint64_t denominator, const ScoreCand* cutoff = nullptr) const;
   std::vector<uint32_t> score_window(uint32_t g) const;  // the ring's unions in order, each closed by kNone

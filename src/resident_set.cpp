@@ -5,11 +5,12 @@
 #include <limits>
 
 #include "errors.hpp"
+#include "dg_score.hpp"
 
 namespace ts {
 
-ResidentSet::ResidentSet(int n_units, int capacity, ss_policy policy, uint32_t window)
-    : n_units_(n_units), policy_(policy), window_(window ? window : 16) {
+ResidentSet::ResidentSet(int n_units, int capacity, ss_policy policy, uint32_t window, bool hysteresis)
+    : n_units_(n_units), policy_(policy), window_(window ? window : 16), hysteresis_(hysteresis) {
   require(capacity >= 0 && capacity <= n_units, SS_E_INVALID, "resident set: capacity must be 0..n_units");
   slot_of_.assign(size_t(n_units), -1);
   unit_in_.assign(size_t(capacity), -1);
@@ -153,6 +154,9 @@ Admission ResidentSet::admit(const std::vector<int32_t>& routed_in, const std::v
         continue;
       }
       s = victim_lru(keep);
+      if (hysteresis_ && policy_ == SS_POLICY_SCORED && s >= 0 &&
+          !scored_admission(score(u), score(unit_in_[size_t(s)]), last_use_[size_t(u)], tick_ + 1))
+        continue;
       if (s < 0) break;  // everything resident is pinned or in use this forward
       int32_t old = unit_in_[size_t(s)];
       slot_of_[size_t(old)] = -1;
@@ -199,10 +203,10 @@ void ResidentSet::observe(const std::vector<int32_t>& routed_in, const std::vect
     for (int32_t u : routed) last_use_[size_t(u)] = tick_;
     return;
   }
-  // SCORED: hits do not refresh recency; a miss (admitted or transient) and a first use do.
+  // Legacy SCORED refreshes misses and first uses. Hysteresis tracks every demand.
   for (int32_t u : misses) last_use_[size_t(u)] = tick_;
   for (int32_t u : routed)
-    if (last_use_[size_t(u)] == 0) last_use_[size_t(u)] = tick_;
+    if (hysteresis_ || last_use_[size_t(u)] == 0) last_use_[size_t(u)] = tick_;
   for (int32_t p : prev_) {
     ++trans_n_[size_t(p)];
     for (int32_t u : routed) ++trans_[size_t(p) * size_t(n_units_) + size_t(u)];

@@ -164,7 +164,15 @@ bool near(double a, double b) { return std::fabs(a - b) <= 1e-6 * (1.0 + std::fa
 
 // Every output tier_plan has, equal; returns the number of differences (printed).
 int compare(const Case& c, const char* label) {
-  const oracle::TierPlan o = oracle::tier_plan(to_oracle(c));
+  auto request = to_oracle(c);
+  // The legacy two-tier engine applied the hard pin limit outside tier_plan.
+  // Limit discretionary clean copies first, then reject mandatory overflow.
+  if (!request.file_tier && request.ram_gib >= 0)
+    request.ram_gib = std::min(request.ram_gib, std::max(0.0, request.max_pinned_gib -
+                                  request.engine_pinned_gib - request.extra_gib));
+  auto o = oracle::tier_plan(request);
+  if (!o.refuse && o.pinned_peak_gib > request.max_pinned_gib)
+    o.refuse = "pinned peak exceeds max_pinned_bytes";
   ss_budget_component ep;
   const ss_budget_in in = to_budget(c, &ep);
   ss_budget_out out;
@@ -315,6 +323,32 @@ struct Card {
 };
 
 }  // namespace
+
+TEST(explicit_caps_include_margins_and_mandatory_pins) {
+  ss_budget_in in;
+  ss_budget_in_defaults(&in);
+  in.keys = 100;
+  in.slot_bytes = in.unit_bytes = 100;
+  in.vram_total_bytes = 2000;
+  in.vram_margin_bytes = 501;
+  in.ram_total_bytes = 3200;
+  in.ram_margin_bytes = 601;
+  in.max_pinned_bytes = 2050;
+  ss_budget_out out{};
+  out.struct_size = sizeof out;
+  CHECK_OK(ss_budget_plan(&in, &out));
+  CHECK_EQ(out.resident, 14u);
+  CHECK_EQ(out.pinned_peak_bytes, 2000u);
+  in.max_pinned_bytes = 4000;
+  CHECK_OK(ss_budget_plan(&in, &out));
+  CHECK_EQ(out.host_planned_bytes, 2500u);
+  in.ram_total_bytes = 0;
+  in.file_tier = 0;
+  CHECK(ss_budget_plan(&in, &out) == SS_E_CAPACITY);
+  in.keys = 0;
+  in.load_staging_bytes = 4001;
+  CHECK(ss_budget_plan(&in, &out) == SS_E_CAPACITY);
+}
 
 TEST(vram_cap_gives_the_arena_the_rest) {
   Card k;
