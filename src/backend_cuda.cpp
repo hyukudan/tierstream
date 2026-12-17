@@ -1,6 +1,5 @@
 // CUDA backend (discrete GPU: RTX PRO 6000, 4090, any CUDA card). Resident pool and stream ring in VRAM, pinned host
-// tier and staging ring in cudaHostAlloc memory, one non-blocking copy stream for every H2D copy (one DMA engine is
-// enough: a second copy stream added nothing on the PRO, spec-rtx-prefill §2.1).
+// tier and staging ring in cudaHostAlloc memory, two non-blocking H2D streams joined at forward boundaries.
 #include <cuda_runtime.h>
 
 #include <string>
@@ -22,6 +21,19 @@ class CudaBackend final : public Backend {
   explicit CudaBackend(int device) : device_(device) {
     ck(cudaSetDevice(device_), "cudaSetDevice");
     ck(cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking), "cudaStreamCreateWithFlags");
+    try {
+      ck(cudaStreamCreateWithFlags(&secondary_, cudaStreamNonBlocking), "cudaStreamCreateWithFlags");
+      ck(cudaEventCreateWithFlags(&joined_, cudaEventDisableTiming), "cudaEventCreateWithFlags");
+    } catch (...) {
+      if (secondary_) cudaStreamDestroy(secondary_);
+      cudaStreamDestroy(copy_);
+      throw;
+    }
+  }
+  void* secondary_copy_stream() override { return secondary_; }
+  void join_copies() override {
+    event_record(joined_, secondary_);
+    stream_wait(nullptr, joined_);
   }
   void* writeback_stream() override {
     if (!wb_) {
@@ -36,6 +48,9 @@ class CudaBackend final : public Backend {
       cudaStreamSynchronize(wb_);
       cudaStreamDestroy(wb_);
     }
+    cudaStreamSynchronize(secondary_);
+    cudaStreamDestroy(secondary_);
+    cudaEventDestroy(joined_);
     if (copy_) {
       cudaStreamSynchronize(copy_);
       cudaStreamDestroy(copy_);
@@ -90,7 +105,10 @@ class CudaBackend final : public Backend {
   void copy_d2d(void* dst, const void* src, size_t n, void* stream) override {
     ck(cudaMemcpyAsync(dst, src, n, cudaMemcpyDeviceToDevice, s(stream)), "cudaMemcpyAsync D2D");
   }
-  void stream_sync(void* stream) override { ck(cudaStreamSynchronize(s(stream)), "cudaStreamSynchronize"); }
+  void stream_sync(void* stream) override {
+    if (!stream) ck(cudaStreamSynchronize(secondary_), "cudaStreamSynchronize (secondary)");
+    ck(cudaStreamSynchronize(s(stream)), "cudaStreamSynchronize");
+  }
 
  private:
   // nullptr = the library's copy stream. The engine's legacy default stream must be passed as cudaStreamLegacy
@@ -98,7 +116,8 @@ class CudaBackend final : public Backend {
   cudaStream_t s(void* stream) const { return stream ? static_cast<cudaStream_t>(stream) : copy_; }
 
   int device_;
-  cudaStream_t copy_ = nullptr;
+  cudaStream_t copy_ = nullptr, secondary_ = nullptr;
+  cudaEvent_t joined_ = nullptr;
   cudaStream_t wb_ = nullptr;
 };
 

@@ -259,7 +259,7 @@ void Ctx::init() {
       int slot = s.rs->place(u, !l.streamable || o_.pin_planned != 0);
       require(slot >= 0, SS_E_CAPACITY, "open: resident pool full (internal)");
       if (o_.fill_residents) {
-        JobPtr j = make_job(int(L), u, at(s.pool, uint64_t(slot) * d_.unit_stride(int(L))), false);
+        JobPtr j = make_job(int(L), u, at(s.pool, uint64_t(slot) * d_.unit_stride(int(L))), false, size_t(slot));
         fill.push_back(j);
         submit(j);
       }
@@ -435,11 +435,10 @@ void Ctx::submit(const JobPtr& j) {
     // Pinned tier -> device: issue the pieces now on the copy stream (no host wait, no reader thread).
     const uint64_t n = d_.layers[size_t(j->layer)].unit_bytes;
     try {
-      std::lock_guard<std::mutex> lk(copy_mu_);
-      be_->stream_wait(nullptr, j->dst_release_ev);
-      be_->stream_wait(nullptr, j->dst_wb_ev);
+      be_->stream_wait(j->copy_stream, j->dst_release_ev);
+      be_->stream_wait(j->copy_stream, j->dst_wb_ev);
 #if !defined(SS_MUTATION_NO_SRC_WAIT)  // test-only mutation build: proves the CUDA test catches its absence
-      be_->stream_wait(nullptr, j->src_wait_ev);
+      be_->stream_wait(j->copy_stream, j->src_wait_ev);
 #else
       if (j->src_wait_ev)  // the mutation reports what it skipped and what else orders this copy
         std::fprintf(stderr, "mutation: source wait skipped (src %p, dst_release %p, dst_wb %p)\n", j->src_wait_ev,
@@ -447,8 +446,8 @@ void Ctx::submit(const JobPtr& j) {
 #endif
       for (uint64_t off = 0; off < n; off += o_.copy_piece_bytes)
         be_->copy_h2d(at(j->dst, off), static_cast<const char*>(j->host_src) + off,
-                      size_t(std::min<uint64_t>(o_.copy_piece_bytes, n - off)), nullptr);
-      be_->event_record(j->done_ev, nullptr);
+                      size_t(std::min<uint64_t>(o_.copy_piece_bytes, n - off)), j->copy_stream);
+      be_->event_record(j->done_ev, j->copy_stream);
     } catch (const Error& e) {
       fail_job(*j, e.status(), e.what());
       throw;
@@ -640,14 +639,13 @@ void Ctx::read_unit_device(Job& j) {
       require(f.pread(buf.host(), a1 - a0, a0) >= delta + len, SS_E_IO, "short read");
       const char* src = at(buf.host(), delta);
       if (want_hash) h.update(src, size_t(len));
-      std::lock_guard<std::mutex> lk(copy_mu_);
       if (!waited) {
-        be_->stream_wait(nullptr, j.dst_release_ev);
-        be_->stream_wait(nullptr, j.dst_wb_ev);
+        be_->stream_wait(j.copy_stream, j.dst_release_ev);
+        be_->stream_wait(j.copy_stream, j.dst_wb_ev);
         waited = true;
       }
-      be_->copy_h2d(at(j.dst, pos + c), src, size_t(len), nullptr);
-      be_->event_record(buf.ev(), nullptr);
+      be_->copy_h2d(at(j.dst, pos + c), src, size_t(len), j.copy_stream);
+      be_->event_record(buf.ev(), j.copy_stream);
       c += len;
     }
     pos += part.bytes;
@@ -655,13 +653,12 @@ void Ctx::read_unit_device(Job& j) {
   if (want_hash && h.digest() != l.hash[size_t(j.unit)])
     fail(SS_E_HASH, "unit (" + std::to_string(j.layer) + ", " + std::to_string(j.unit) +
                         ") bytes differ from the descriptor hash");
-  std::lock_guard<std::mutex> lk(copy_mu_);
-  be_->event_record(j.done_ev, nullptr);
+  be_->event_record(j.done_ev, j.copy_stream);
 }
 
 // ---- jobs and placement --------------------------------------------------------------------------------------------
 
-JobPtr Ctx::make_job(int layer, int unit, void* dst, bool spec) {
+JobPtr Ctx::make_job(int layer, int unit, void* dst, bool spec, size_t slot) {
   JobPtr j = std::make_shared<Job>();
   j->layer = layer;
   j->unit = unit;
@@ -675,6 +672,10 @@ JobPtr Ctx::make_job(int layer, int unit, void* dst, bool spec) {
     if (j->src_wait_ev) ++xst_.rereads;
   }
   if (!be_->unified()) {
+    // CUDA permits concurrent submission. Other jobs can interleave between
+    // pieces: their destinations differ and each lease owns its source event.
+    // Keep successive writers of a reused slot ordered, including unclaimed speculation.
+    if (slot & 1) j->copy_stream = be_->secondary_copy_stream();
     if (!ev_pool_.empty()) {
       j->done_ev = ev_pool_.back();
       ev_pool_.pop_back();
@@ -691,7 +692,7 @@ void Ctx::fetch_into_persistent(int layer, int unit, int slot, bool spec, void* 
     std::lock_guard<std::mutex> lk(q_mu_);
     ra_abandon_locked(*s.ra[size_t(unit)]);
   }
-  JobPtr j = make_job(layer, unit, at(s.pool, uint64_t(slot) * d_.unit_stride(layer)), spec);
+  JobPtr j = make_job(layer, unit, at(s.pool, uint64_t(slot) * d_.unit_stride(layer)), spec, size_t(slot));
   j->dst_wb_ev = dst_wb_ev;
   fwd_jobs_.push_back(j);  // tracked before anything points at it (end() drains and rolls back what it tracks)
   s.loc[size_t(unit)] = Persistent;
@@ -1004,18 +1005,17 @@ void Ctx::run_ra_child(Job& j) {
     if (test_inject_.load() == 4 && test_inject_.exchange(0) == 4) fail(SS_E_IO, "read-ahead: injected copy failure");
     return;
   }
-  std::lock_guard<std::mutex> lk(copy_mu_);
   // Test-only mutation 6 (must make the CUDA test fail): skip this landing's wait for the slot's previous reader.
-  if (!(test_inject_.load() == 6 && test_inject_.exchange(0) == 6)) be_->stream_wait(nullptr, j.dst_release_ev);
-  if (!skip_wb) be_->stream_wait(nullptr, j.dst_wb_ev);
+  if (!(test_inject_.load() == 6 && test_inject_.exchange(0) == 6)) be_->stream_wait(j.copy_stream, j.dst_release_ev);
+  if (!skip_wb) be_->stream_wait(j.copy_stream, j.dst_wb_ev);
   for (uint64_t off = 0; off < l.unit_bytes; off += o_.copy_piece_bytes) {
     be_->copy_h2d(at(j.dst, off), src + off, size_t(std::min<uint64_t>(o_.copy_piece_bytes, l.unit_bytes - off)),
-                  nullptr);
+                  j.copy_stream);
     j.issued_piece = true;
     if (test_inject_.load() == 4 && test_inject_.exchange(0) == 4) fail(SS_E_IO, "read-ahead: injected copy failure");
   }
-  be_->event_record(ra_ev_[b], nullptr);  // the next read into this buffer host-waits it
-  be_->event_record(j.done_ev, nullptr);
+  be_->event_record(ra_ev_[b], j.copy_stream);  // the next read into this buffer host-waits it
+  be_->event_record(j.done_ev, j.copy_stream);
 }
 
 // Exclusive tier mode: free blocks an admission may write victims back into. A speculative admission
@@ -1135,7 +1135,7 @@ bool Ctx::fetch_into_ring(int layer, int unit, bool spec) {
     if (ring_[i].owner >= 0) continue;
     rc->cursor = (i - rc->first + 1) % rc->count;
     LayerState& s = L_[size_t(layer)];
-    JobPtr j = make_job(layer, unit, ring_[i].dev, spec);
+    JobPtr j = make_job(layer, unit, ring_[i].dev, spec, i);
     fwd_jobs_.push_back(j);
     // The slot's previous reader is the layer that released it last (its latest record is at or after that use).
     j->dst_release_ev = ring_owner_ev_[i];
@@ -1234,7 +1234,7 @@ void Ctx::seed(int layer, const int32_t* units, int n) {
       int slot = s.rs->place(u, false);
       if (slot < 0) break;  // no free slot left: seeds never evict
       placed.push_back(u);
-      JobPtr j = make_job(layer, u, at(s.pool, uint64_t(slot) * d_.unit_stride(layer)), false);
+      JobPtr j = make_job(layer, u, at(s.pool, uint64_t(slot) * d_.unit_stride(layer)), false, size_t(slot));
       jobs.push_back(j);
       submit(j);
     }
@@ -1642,6 +1642,9 @@ void Ctx::end() {
         ring_[i].job.reset();
       }
   }
+  // All readers have submitted their final events. Include both lanes in
+  // blocks_ev_ and each layer's ready_ev, even on a partially failed forward.
+  if (!be_->unified()) be_->join_copies();
   // Exclusive (every job of the forward has ended above): promotions free their blocks; the copy stream waits for
   // this forward's write-backs (every block they wrote is complete before a later forward reads it), then marks
   // blocks_ev_ after every H2D of this forward (the next forward's first write-back waits for it before reusing a
@@ -1656,12 +1659,12 @@ void Ctx::end() {
           free_block(int(L), u);
     }
     if (!be_->unified()) {
-      std::lock_guard<std::mutex> lk(copy_mu_);
       if (!wb_evs_.empty()) {
         be_->event_record(wb_mark_ev_, wb_stream_);
         be_->stream_wait(nullptr, wb_mark_ev_);
       }
       be_->event_record(blocks_ev_, nullptr);
+      if (void* second = be_->secondary_copy_stream()) be_->stream_wait(second, blocks_ev_);
       wb_gate_ = true;
     }
     for (int64_t g : wb_units_) wb_pending_[size_t(g)] = nullptr;
@@ -1675,7 +1678,6 @@ void Ctx::end() {
   // Persistent copies of this forward are issued (Done) but may still be in flight on the copy stream: the next
   // acquire of each such layer waits for this point (they would otherwise be hits with no wait).
   if (!be_->unified()) {
-    std::lock_guard<std::mutex> lk(copy_mu_);
     for (size_t L = 0; L < L_.size(); ++L) {
       LayerState& s = L_[L];
       if (!s.rs) continue;

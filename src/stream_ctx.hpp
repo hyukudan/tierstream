@@ -36,6 +36,7 @@ struct Job {
   void* dst_release_ev = nullptr;   // writes to dst wait for it
   void* dst_wb_ev = nullptr;        // exclusive: writes to dst also wait for the write-back of its previous unit
   void* src_wait_ev = nullptr;      // exclusive: host_src is a block whose write-back of this forward lands first
+  void* copy_stream = nullptr;      // fixed before submission, shared by every piece and event of this job
   void* done_ev = nullptr;          // non-unified: recorded on the copy stream after the last piece
   std::atomic<int> state{Queued};
   ss_status err_status = SS_OK;
@@ -176,7 +177,7 @@ class Ctx {
   void fail_job(Job& j, ss_status st, const char* msg) noexcept;
   class StagingLease;
   void wait_job(Job& j);
-  JobPtr make_job(int layer, int unit, void* dst, bool spec);
+  JobPtr make_job(int layer, int unit, void* dst, bool spec, size_t slot);
   void fetch_into_persistent(int layer, int unit, int slot, bool spec, void* dst_wb_ev = nullptr);
   bool fetch_into_ring(int layer, int unit, bool spec);
   void dispatch_pending();
@@ -251,7 +252,6 @@ class Ctx {
   std::vector<size_t> staging_free_;
   std::mutex staging_mu_;
   std::condition_variable staging_cv_;
-  std::mutex copy_mu_;  // groups wait + pieces + record on the copy stream
 
   std::mutex q_mu_;
   std::condition_variable q_cv_;
