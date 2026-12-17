@@ -32,6 +32,32 @@ class Native(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ds.read_layer(src, 0)
 
+    def test_layouts(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "input"
+            pair = [dict(offset=0, stride=48, bytes=48), dict(offset=384*48, stride=3, bytes=3)]
+            def data(i, n):
+                return bytes((i + j * 37) % 256 for j in range(n))
+            src.write_bytes(b"".join(data(i, n) for n in (48, 3) for i in ds.ORDER))
+            for layout, tag in [("planar", "e8m0"), ("b17", "b17")]:
+                dst = root / layout
+                part, = ds.pack_layer(src, pair, dst, 0, layout)
+                self.assertEqual(part["format"], "x-ds41-mxfp4-" + tag)
+                self.assertEqual(part["stride"], 51)
+                packed = dst.read_bytes()
+                for i in range(384):
+                    weights, scales = data(i, 48), data(i, 3)
+                    unit = packed[i*51:(i+1)*51]
+                    if layout == "planar":
+                        self.assertEqual(unit, weights + scales)
+                    else:
+                        for j in range(3):
+                            block = unit[j*17:(j+1)*17]
+                            self.assertEqual(block[0], scales[j])
+                            codes = [x & 15 for x in block[1:]] + [x >> 4 for x in block[1:]]
+                            self.assertEqual(codes, [v for x in weights[j*16:(j+1)*16] for v in (x & 15, x >> 4)])
+
     def test_tensor_contract(self):
         h = {}
         pos = 0
@@ -43,6 +69,8 @@ class Native(unittest.TestCase):
                     pos += width
         pair = ds.parts(h, 123, pos + 123, 0)
         self.assertEqual([p["bytes"] for p in pair], [17694720, 1105920])
+        unit = ds.b17(*(bytes(p["bytes"]) for p in pair))
+        self.assertEqual((len(unit), len(unit) % 4096), (18800640, 0))
         with self.assertRaises(ValueError):
             ds.parts(h, 123, pos + 122, 0)
         h[key]["data_offsets"][0] -= 1

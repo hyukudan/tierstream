@@ -48,29 +48,61 @@ def ranges(pair, packed=False):
             for _ in range(40) for e in rng.sample(range(384), 6) for p in pair]
 
 
-def pack_layer(path, pair, dest, layer):
+def unpack_b17(data):
+    # Each row has an integral number of blocks. Keep matrix order w1, w2, w3.
+    import numpy as np
+
+    blocks = np.frombuffer(data, np.uint8).reshape(-1, 17)
+    codes = np.empty((len(blocks), 16), np.uint8)
+    lo, hi = blocks[:, 1::2], blocks[:, 2::2]
+    codes[:, :8] = (lo & 15) | (hi << 4)
+    codes[:, 8:] = (lo >> 4) | (hi & 240)
+    return codes.tobytes(), blocks[:, 0].tobytes()
+
+
+def b17(weights, scales):
+    import numpy as np
+
+    codes = np.frombuffer(weights, np.uint8).reshape(-1, 16)
+    blocks = np.empty((len(codes), 17), np.uint8)
+    blocks[:, 0] = np.frombuffer(scales, np.uint8)
+    # Native bytes pair adjacent elements. HIP pairs element i with i + 16.
+    first, last = codes[:, :8], codes[:, 8:]
+    blocks[:, 1::2] = (first & 15) | (last << 4)
+    blocks[:, 2::2] = (first >> 4) | (last & 240)
+    return blocks.tobytes()
+
+
+def pack_layer(path, pair, dest, layer, layout="planar"):
+    fmt = {"planar": "x-ds41-mxfp4-e8m0", "b17": "x-ds41-mxfp4-b17"}[layout]
     unit = sum(p["bytes"] for p in pair)
     with path.open("rb") as src, dest.open("xb+") as out:
         for i in range(384):
+            parts = []
             for p in pair:
                 src.seek(p["offset"] + ROUTER_TO_SLOT[i] * p["stride"])
                 data = src.read(p["bytes"])
                 if len(data) != p["bytes"]:
                     raise ValueError(f"short source read for expert {i}")
-                out.write(data)
-        out.seek(0)
+                parts.append(data)
+            if layout == "b17":
+                out.write(b17(*parts))
+            else:
+                out.writelines(parts)
         for slot, expert in enumerate(ORDER):
             out.seek(expert * unit)
-            for p in pair:
+            actual = (unpack_b17(out.read(unit)) if layout == "b17"
+                      else [out.read(p["bytes"]) for p in pair])
+            for p, recovered in zip(pair, actual):
                 src.seek(p["offset"] + slot * p["stride"])
                 data = src.read(p["bytes"])
-                if len(data) != p["bytes"] or data != out.read(p["bytes"]):
+                if len(data) != p["bytes"] or data != recovered:
                     raise ValueError(f"verification failed for expert {expert}")
-    return [dict(name="expert", source=layer, format="x-ds41-mxfp4-e8m0",
+    return [dict(name="expert", source=layer, format=fmt,
                  offset=0, stride=unit, bytes=unit)]
 
 
-def build(root, output, bench):
+def build(root, output, bench, layout="planar"):
     # Check every header before writing any weights. Never overwrite an existing pack.
     inputs = []
     for layer in range(1 if bench else 40):
@@ -80,7 +112,7 @@ def build(root, output, bench):
     sources, layers = [], []
     for layer, (path, pair) in enumerate(inputs):
         dest = output / f"layer-{layer:02d}.bin"
-        packed = pack_layer(path, pair, dest, layer)
+        packed = pack_layer(path, pair, dest, layer, layout)
         if bench:
             for name, spans in [("native", ranges(pair)), ("aligned", ranges(packed, True))]:
                 (output / (name + ".json")).write_text(json.dumps(spans), encoding="utf-8")
@@ -97,5 +129,6 @@ if __name__ == "__main__":
     parser.add_argument("root", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--bench", action="store_true", help="pack only layer zero and emit benchmark ranges")
+    parser.add_argument("--layout", choices=("planar", "b17"), default="planar", help="b17 requires NumPy")
     args = parser.parse_args()
-    build(args.root, args.output, args.bench)
+    build(args.root, args.output, args.bench, args.layout)
