@@ -88,7 +88,7 @@ uint64_t dg_mapped_bytes(uint32_t G) {
   // Record[G], PredRecord[G], flag[G], pflag[G], ready[G], then done / err_code / err_aux / host_abort / host_seq /
   // began / err_count, then the layer tokens' part records, part flags and part ready words
   return align64(uint64_t(G) * sizeof(DgRecord)) + align64(uint64_t(G) * sizeof(DgPredRecord)) +
-         3 * align64(uint64_t(G) * 4) + align64(7 * 4) + align64(uint64_t(kDgMaxParts) * sizeof(DgRecord)) +
+         3 * align64(uint64_t(G) * 4) + align64(10 * 4) + align64(uint64_t(kDgMaxParts) * sizeof(DgRecord)) +
          2 * align64(uint64_t(kDgMaxParts) * 4);
 }
 
@@ -112,7 +112,7 @@ void dg_fit_load_ring(DgLayout& x, uint64_t available, uint64_t target) {
 
 DgHostBytes dg_host_bytes(uint32_t gated, uint64_t unit_bytes, uint64_t part_max, uint64_t max_align,
                           uint64_t staging_request, uint32_t disk_queue, uint32_t disk_staging,
-                          uint32_t landing_blocks) {
+                          uint32_t landing_blocks, uint64_t keys) {
   // A bounce buffer per reader (the context's own thread, and each disk reader with dg_disk_queue > 1: none waits for
   // another's): min(staging_bytes, 16 MiB), at least 4 x the largest source alignment; with disk readers each is cut
   // to what the largest part's covering read needs (one read per part, never more than that size).
@@ -130,7 +130,7 @@ DgHostBytes dg_host_bytes(uint32_t gated, uint64_t unit_bytes, uint64_t part_max
   }
   const uint64_t bounce_total = mul_ck(h.bounce, h.bounce_readers, "the bounce buffers");
   h.staging = (add_ck(unit_bytes, 4095, "the staging buffer") / 4096) * 4096;
-  h.mapped = dg_mapped_bytes(gated);
+  h.mapped = add_ck(dg_mapped_bytes(gated), keys, "tier directory");
   h.disk_staging = mul_ck(disk_staging, host_stride(unit_bytes), "the disk staging buffers");
   h.landing = mul_ck(landing_blocks, host_stride(unit_bytes), "the landing blocks");
   // (total() cannot overflow once this sum did not)
@@ -438,7 +438,7 @@ DgLayout dg_layout(const Desc& d, const Plan& p, const ss_options& o) {
   for (const Source& src : d.sources) max_align = std::max(max_align, src.align);
   for (int L : x.gated)
     for (const Part& part : d.layers[size_t(L)].parts) part_max = std::max(part_max, part.bytes);
-  const DgHostBytes hb = dg_host_bytes(G, x.unit_bytes, part_max, max_align, bounce_request(o), x.disk_queue, uma ? 0 : x.S, x.L);
+  const DgHostBytes hb = dg_host_bytes(G, x.unit_bytes, part_max, max_align, bounce_request(o), x.disk_queue, uma ? 0 : x.S, x.L, x.keys);
   x.bounce_bytes = hb.bounce;
   x.bounce_readers = hb.bounce_readers;
   const uint64_t bounce_total = hb.bounce_total();

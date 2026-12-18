@@ -657,6 +657,12 @@ typedef struct ss_dg_device_view {  /* passed by value to the engine's kernels *
    * then fails the token. An engine kernel that reads slot_of itself must apply ss_dg_slot's two rules: abort set ->
    * the guard slot; an entry < 0 -> atomicOr(absent_err, 1) and the guard slot. */
   uint32_t* absent_err;
+  /* Sized extension. tier_of is device accessible (0 resident, 1 RAM including ready
+   * landings, 2 file). Counts are unique per export, readable after its stream event. */
+  const uint8_t* tier_of;
+  uint32_t* file_misses;
+  uint32_t* total_misses;
+  const uint64_t* arena_write_gen;  /* HIP payload publication generation */
 } ss_dg_device_view;
 /* Kept units in any token: a unit kept on the device (an ss_dg_make_resident set, or an ss_dg_keep unit from the
  * boundary at which it is on the device) resolves through ss_dg_slot / ss_dg_slot_if_ready in every token, its layer
@@ -899,6 +905,8 @@ typedef struct ss_dg_stats {
   uint64_t cold_bypass, ram_promotions, hot_protected_skips;
   uint64_t free_host_blocks;  /* unused pinned home blocks at the last fold, excluding staging and landing */
   uint64_t expert_d2h_bytes;
+  /* Pruned speculative handles and chunked reads stopped part-way by pruning. */
+  uint64_t landing_pruned, landing_aborted_chunks;
 } ss_dg_stats;
 SS_API ss_status ss_stats_dg_sized(const ss_ctx* c, ss_dg_stats* out, uint32_t size);
 static inline ss_status ss_stats_dg(const ss_ctx* c, ss_dg_stats* out) {
@@ -1435,6 +1443,17 @@ SS_API ss_status ss_dg_make_resident(ss_ctx* c, int g, const int32_t* ids, int n
  * follow normal token expiry and reset rules. ids may be NULL for n = 0. */
 #define SS_DG_PREFETCH_LANDINGS 1
 SS_API ss_status ss_dg_prefetch_landings(ss_ctx* c, int g, const int32_t* ids, int n);
+
+#define SS_DG_SHADOW_PIPELINE 1
+/* Between tokens. Cancel speculative reads outside keep for this layer only.
+ * A running read retains its block until the worker acknowledges cancellation. */
+SS_API ss_status ss_dg_prune_landings(ss_ctx* c, int g, const int32_t* keep, int n);
+#define SS_DG_ARENA_TAIL 1
+/* Borrows part zero and reserves matching slots across parts. Release holds and finish all device users before borrowing
+ * or returning. make_resident remains available. Return before decode, reset or close. */
+SS_API ss_status ss_dg_borrow_arena_tail(ss_ctx* c, uint64_t min_bytes, void** ptr, uint64_t* bytes, uint32_t* slots);
+SS_API ss_status ss_dg_return_arena_tail(ss_ctx* c);
+
 
 /* Placement rounds (docs/design.md §3.10). Engine thread, between tokens, with the state rules of ss_dg_set_policy.
    Each gated unit has a decayed count s = decay x s + hits, hits = the steps that exported it since the previous round

@@ -131,6 +131,7 @@ typedef ss_tier_mode ts_tier_mode;
 #define TS_DEVPROF_NO_ENV SS_DEVPROF_NO_ENV
 #define TS_DEVPROF_NO_RUNTIME SS_DEVPROF_NO_RUNTIME
 #define TS_DEVPROF_SCHEMA SS_DEVPROF_SCHEMA
+#define TS_DG_ARENA_TAIL SS_DG_ARENA_TAIL
 #define TS_DG_AUTO_EVICT SS_DG_AUTO_EVICT
 #define TS_DG_BANK_KEEP SS_DG_BANK_KEEP
 #define TS_DG_BANK_KEEP_MID SS_DG_BANK_KEEP_MID
@@ -161,6 +162,7 @@ typedef ss_tier_mode ts_tier_mode;
 #define TS_DG_SEED_ORDER SS_DG_SEED_ORDER
 #define TS_DG_SET_POLICY SS_DG_SET_POLICY
 #define TS_DG_SET_SCHED SS_DG_SET_SCHED
+#define TS_DG_SHADOW_PIPELINE SS_DG_SHADOW_PIPELINE
 #define TS_HAVE_PACK SS_HAVE_PACK
 #define TS_HAVE_STATS_SNAPSHOT SS_HAVE_STATS_SNAPSHOT
 #define TS_MFILE SS_MFILE
@@ -283,6 +285,9 @@ TS_API ss_status ts_budget_ledger_observe(ss_budget_ledger* l, const char* stage
 TS_API int ts_budget_ledger_within_caps(const ss_budget_ledger* l);
 TS_API ss_status ts_dg_make_resident(ss_ctx* c, int g, const int32_t* ids, int n);
 TS_API ss_status ts_dg_prefetch_landings(ss_ctx* c, int g, const int32_t* ids, int n);
+TS_API ss_status ts_dg_prune_landings(ss_ctx* c, int g, const int32_t* keep, int n);
+TS_API ss_status ts_dg_borrow_arena_tail(ss_ctx* c, uint64_t min_bytes, void** ptr, uint64_t* bytes, uint32_t* slots);
+TS_API ss_status ts_dg_return_arena_tail(ss_ctx* c);
 TS_API void ts_dg_round_defaults_sized(ss_dg_round_params* p, uint32_t size);
 TS_API ss_status ts_dg_round_sized(ss_ctx* c, const ss_dg_round_params* p, ss_dg_round_result* out, uint32_t size);
 TS_API ss_status ts_dg_round_cancel(ss_ctx* c);

@@ -20,6 +20,9 @@ struct Dev {
   uint32_t* err_count = nullptr;
   uint32_t* err_code = nullptr;
   uint32_t* err_aux = nullptr;
+  const uint8_t* tier_of = nullptr;
+  uint32_t* file_misses = nullptr;
+  uint32_t* total_misses = nullptr;
   uint32_t* any_miss = nullptr;  // [G]
   uint32_t* absent_err = nullptr;  // set by a slot lookup that met an absent entry without abort (ss_dg_slot)
   const int32_t* slot_of = nullptr;

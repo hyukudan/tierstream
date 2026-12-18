@@ -93,7 +93,7 @@ DgHostBytes lib_bytes(const ss_budget_in& in, bool three) {
           "ss_budget_plan: dg_disk_queue must be 0..64 (ss_budget_in_dg_library resolves SS_DG_DISK_QUEUE_AUTO)");
   return dg_host_bytes(in.dg_gated_layers, in.unit_bytes, in.dg_part_max_bytes, in.dg_source_align,
                        in.dg_bounce_request, three ? std::max<uint32_t>(in.dg_disk_queue, 1) : 0,
-                       three ? in.staging : 0, three ? in.dg_landing_blocks : 0);
+                       three ? in.staging : 0, three ? in.dg_landing_blocks : 0, in.keys);
 }
 // Its fixed host part (the file tier's staging buffers are planned as units already) and the pinned share of that
 // (SS_DG_LANDING: the landing blocks are fixed and pinned, 0 unless asked for).

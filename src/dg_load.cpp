@@ -991,6 +991,13 @@ void DgReadPool::abort(void* handle) noexcept {
   done_cv_.notify_all();
 }
 
+bool DgReadPool::wait_slice(void* handle) {
+  std::unique_lock<std::mutex> lock(mu_);
+  return done_cv_.wait_for(lock, std::chrono::microseconds(25), [handle] {
+    return static_cast<Job*>(handle)->done;
+  });
+}
+
 bool DgReadPool::done(void* handle) {
   std::lock_guard<std::mutex> lk(mu_);
   return static_cast<Job*>(handle)->done;

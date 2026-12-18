@@ -350,19 +350,32 @@ void DgService::serve_token(uint32_t seq) {
     }
     ids_.assign(r.ids, r.ids + n);
     const DgStats before = core_->stats();
-    core_->serve_demand(g, ids_.data(), n, mask, [this] { pump_hint(); });  // throws on an id outside the layer
-    const auto t_demand = clock_type::now();
-    t.demand_us = us_since(t_seen, t_demand);  // ends at ready, before recency (site.cu)
-    core_->serve_use(g, ids_.data(), n, mask);
-    if (n_pred > 0 && run_[g + 1]) {  // (a prediction for a layer this token does not export is ignored)
-      wait_word(&m_.pflag[g], seq, "prediction flag", g, false);
-      const auto t_pw = clock_type::now();
-      t.pred_wait_us = us_since(t_demand, t_pw);
-      const DgPredRecord& pr = m_.prec[g];
+    const bool promised = n_pred && run_[g + 1];
+    bool dispatched = false;
+    auto dispatch = [&] {
+      const auto& pr = m_.prec[g];
       require(pr.n_pred == n_pred, SS_E_BACKEND,
               "device-gated: gated layer " + std::to_string(g) + " predicted " + std::to_string(pr.n_pred) +
                   " ids, its export promised " + std::to_string(n_pred));
       pred_.assign(pr.pred, pr.pred + n_pred);
+      if (dg_load_acquire(&m_.flag[g + 1]) != seq) {
+        core_->predict_landings(g + 1, pred_.data(), n_pred, n);
+        first_future_ = g + 2;  // older rolling hints cannot reintroduce pruned reads
+      }
+      dispatched = true;
+    };
+    core_->serve_demand(g, ids_.data(), n, mask, [&] {
+      if (promised && !dispatched && dg_load_acquire(&m_.pflag[g]) == seq) dispatch();
+      pump_hint();
+    });
+    const auto t_demand = clock_type::now();
+    t.demand_us = us_since(t_seen, t_demand);  // ends at ready, before recency (site.cu)
+    core_->serve_use(g, ids_.data(), n, mask);
+    if (promised) {
+      if (!dispatched) wait_word(&m_.pflag[g], seq, "prediction flag", g, false);
+      const auto t_pw = clock_type::now();
+      t.pred_wait_us = us_since(t_demand, t_pw);
+      if (!dispatched) dispatch();
       core_->serve_prediction(g + 1, pred_.data(), n_pred, n, dg_load_acquire(&m_.flag[g + 1]) == seq);
       t.prefetch_us = us_since(t_pw, clock_type::now());
     }

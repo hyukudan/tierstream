@@ -1006,6 +1006,21 @@ ss_status ts_dg_set_matrix_callback(ss_ctx* c, uint64_t bytes, ts_dg_matrix_call
   return ctx_guard(c, [&] { dg_ctx(c, "ts_dg_set_matrix_callback").set_matrix_callback(bytes, callback, user); });
 }
 
+ss_status ss_dg_prune_landings(ss_ctx* c, int g, const int32_t* keep, int n) {
+  return ctx_guard(c, [&] { dg_ctx(c, "ss_dg_prune_landings").prune_landings(g, keep, n); });
+}
+
+ss_status ss_dg_borrow_arena_tail(ss_ctx* c, uint64_t minimum, void** ptr, uint64_t* bytes, uint32_t* slots) {
+  return ctx_guard(c, [&] {
+    need(ptr && bytes && slots && minimum, "ss_dg_borrow_arena_tail: invalid arguments");
+    dg_ctx(c, "ss_dg_borrow_arena_tail").borrow_arena_tail(minimum, ptr, bytes, slots);
+  });
+}
+
+ss_status ss_dg_return_arena_tail(ss_ctx* c) {
+  return ctx_guard(c, [&] { dg_ctx(c, "ss_dg_return_arena_tail").return_arena_tail(); });
+}
+
 ss_status ss_dg_prefetch_landings(ss_ctx* c, int g, const int32_t* ids, int n) {
   return ctx_guard(c, [&] { dg_ctx(c, "ss_dg_prefetch_landings").prefetch_landings(g, ids, n); });
 }

@@ -112,6 +112,9 @@ ss_status ts_budget_ledger_observe(ss_budget_ledger* l, const char* stage, uint6
 int ts_budget_ledger_within_caps(const ss_budget_ledger* l) { return ss_budget_ledger_within_caps(l); }
 ss_status ts_dg_make_resident(ss_ctx* c, int g, const int32_t* ids, int n) { return ss_dg_make_resident(c, g, ids, n); }
 ss_status ts_dg_prefetch_landings(ss_ctx* c, int g, const int32_t* ids, int n) { return ss_dg_prefetch_landings(c, g, ids, n); }
+ss_status ts_dg_prune_landings(ss_ctx* c, int g, const int32_t* keep, int n) { return ss_dg_prune_landings(c, g, keep, n); }
+ss_status ts_dg_borrow_arena_tail(ss_ctx* c, uint64_t min_bytes, void** ptr, uint64_t* bytes, uint32_t* slots) { return ss_dg_borrow_arena_tail(c, min_bytes, ptr, bytes, slots); }
+ss_status ts_dg_return_arena_tail(ss_ctx* c) { return ss_dg_return_arena_tail(c); }
 void ts_dg_round_defaults_sized(ss_dg_round_params* p, uint32_t size) { ss_dg_round_defaults_sized(p, size); }
 ss_status ts_dg_round_sized(ss_ctx* c, const ss_dg_round_params* p, ss_dg_round_result* out, uint32_t size) { return ss_dg_round_sized(c, p, out, size); }
 ss_status ts_dg_round_cancel(ss_ctx* c) { return ss_dg_round_cancel(c); }

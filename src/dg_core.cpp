@@ -247,6 +247,7 @@ void DgCore::to_lower(uint32_t k, bool cold) {
     x.home = Home::File;
     ++on_file_;
   }
+  if (table_[k] < 0) publish_tier(k);
 }
 
 // Reserve a home only for persistent exclusive victims. The caller owns
@@ -305,6 +306,7 @@ void DgCore::drop_host(uint32_t k, bool count) {
   x.block = -1;
   x.home = Home::File;
   ++on_file_;
+  publish_tier(k);
   if (count) ++st_.disk_drops;
 }
 
@@ -421,6 +423,7 @@ void DgCore::undo_pending(const Pending& p) {
     if (p.free_counted) --demand_free_used_;
   }
   x.home = Home::File;
+  publish_tier(p.key);
   x.slot = -1;
   x.via_prefetch = x.used = x.pf_late = false;
   x.pf_kind = 0;
@@ -446,7 +449,7 @@ void DgCore::drain_pending(size_t n) {
 // is independent of the others (its own key, slot, staging buffer and events), so ending them out of fetch order
 // enqueues the same work per record. After a failed copy every record still pending, picked or not, is ended and
 // undone in this call (nothing more is enqueued), as when everything was drained.
-void DgCore::end_reads(const std::function<bool(const Pending&)>& pick) {
+void DgCore::end_reads(const std::function<bool(const Pending&)>& pick, const std::function<void()>& poll) {
   if (pending_.empty()) return;
   std::vector<uint8_t> picked(pending_.size());  // decided first: nothing has changed if a pick throws
   for (size_t i = 0; i < pending_.size(); ++i) picked[i] = pick(pending_[i]) ? 1 : 0;
@@ -468,6 +471,14 @@ void DgCore::end_reads(const std::function<bool(const Pending&)>& pick) {
       st_.disk_carried_bytes += unit_bytes_;
     }
     const auto t0 = std::chrono::steady_clock::now();
+    // A bad mailbox must not strand any handle already detached from pending_.
+    if (poll && c_.landing_blocks && !first) {
+      try {
+        while (!t_->wait_slice(p.handle)) poll();
+      } catch (...) {
+        first = std::current_exception();
+      }
+    }
     bool read_ok = true;
     try {
       uint64_t demanded = p.prefetch ? 0 : unit_bytes_;
@@ -525,13 +536,13 @@ void DgCore::drain_key(uint32_t k) {
 // not disappear: a later touch of its key, its staging buffer's reuse (take_stage), a full read queue with no demand
 // read to end first, or the boundary's drain ends it. (A routed one was a miss, already ended by its cover; this ends
 // any left.) DG_PF_LEGACY: every prefetch read of layer g, as before.
-void DgCore::drain_layer(uint32_t g, const uint32_t* ids, uint32_t n) {
+void DgCore::drain_layer(uint32_t g, const uint32_t* ids, uint32_t n, const std::function<void()>& poll) {
   const uint32_t first = key(g, 0);
   const bool legacy = c_.pf_legacy;
-  drain_through([this, g, ids, n, first, legacy](const Pending& p) {
+  end_reads([this, g, ids, n, first, legacy](const Pending& p) {
     return !p.prefetch ||
            (gated_of(p.key) == g && (legacy || std::find(ids, ids + n, p.key - first) != ids + n));
-  });
+  }, poll);
 }
 
 void DgCore::enter() {
@@ -578,6 +589,7 @@ void DgCore::expire_layer_landings(uint32_t g, const uint32_t* ids, uint32_t n) 
 bool DgCore::cancel_landing(size_t i) {
   DgTransport::LandingEnd end;
   if (!t_->read_landing_cancel(landing_[i].handle, &end)) return false;
+  if (landing_[i].pruned && end.aborted_bytes) ++st_.landing_aborted_chunks;
   const uint32_t k = landing_[i].key;
   erase_landing(i);
   unland(k);
@@ -641,6 +653,96 @@ bool DgCore::land(uint32_t k) {
   return true;
 }
 
+void DgCore::prune_predictions(uint32_t g, const uint32_t* keep, uint32_t n) {
+  require(g < gated() && (!n || keep), SS_E_INVALID, "prune: invalid layer or list");
+  for (uint32_t j = 0; j < n; ++j)
+    require(keep[j] < units(g), SS_E_INVALID, "prune: invalid unit");
+  const uint32_t base = key(g, 0);
+  for (size_t i = 0; i < landing_.size();) {
+    auto& r = landing_[i];
+    const uint32_t id = r.key - base;
+    if (r.doomed || id >= units(g) || (n && std::find(keep, keep + n, id) != keep + n)) {
+      ++i;
+      continue;
+    }
+    ++st_.landing_pruned;
+    r.pruned = true;
+    if (cancel_landing(i)) continue;  // swapped in a new handle
+    r.doomed = true;
+    t_->read_landing_abort(r.handle);
+    ++i;
+  }
+}
+
+void DgCore::rank_predictions(uint32_t g_next, const uint32_t* pred, uint32_t n,
+                              uint32_t n_export, bool account) {
+  const auto nu = units(g_next);
+  const uint32_t rows = wp_.top_k ? n_export / wp_.top_k : 0;
+  if (!wp_.top_k || n_export % wp_.top_k != 0 || rows == 0 || n % rows != 0)
+    fail(SS_E_BACKEND, "winpf: gated layer " + std::to_string(g_next - 1) + " exported " + std::to_string(n_export) +
+                           " ids and " + std::to_string(n) + " predicted ids: not rows x top_k (" +
+                           std::to_string(wp_.top_k) + ") and rows x K");
+  const uint32_t per = n / rows;
+  cand_.clear();
+  for (uint32_t i = 0; i < n; ++i) {
+    if (pred[i] >= nu) {  // advice: dropped before any key is computed
+      if (account) ++st_.pred_invalid;
+      continue;
+    }
+    const uint32_t r = i / per, q = i % per;
+    bool dup = false;  // an id twice in one row votes once
+    for (uint32_t j = i - q; j < i && !dup; ++j) dup = pred[j] == pred[i];
+    if (dup) continue;
+    const float w = r < win_w_.size() ? win_w_[r] : 1.0f;
+    bool found = false;
+    for (Cand& c : cand_)
+      if (c.unit == pred[i]) {
+        c.votes += w;
+        c.rank = std::min(c.rank, q);
+        found = true;
+        break;
+      }
+    if (!found) cand_.push_back({w, q, pred[i]});
+  }
+  if (account) st_.predicted += cand_.size();
+  std::sort(cand_.begin(), cand_.end(), [](const Cand& a, const Cand& b) {
+    if (a.votes != b.votes) return a.votes > b.votes;
+    if (a.rank != b.rank) return a.rank < b.rank;
+    return a.unit < b.unit;
+  });
+}
+
+uint32_t DgCore::prediction_bucket(float votes, uint32_t rank) {
+  return uint32_t(std::min(4L, std::lround(votes))) * 3u + (rank <= 1 ? 0u : rank <= 3 ? 1u : 2u);
+}
+
+// Safe inside demand: no enter(), slot allocation, recency updates or demand joins.
+// Window predictions must first go through the vote and precision filters.
+void DgCore::predict_landings(uint32_t g, const uint32_t* ids, uint32_t n, uint32_t n_export) {
+  if (!c_.landing_blocks) return;
+  require(g < gated() && n <= kDgMaxIds, SS_E_INVALID, "prediction: invalid layer or count");
+  uint32_t ranked[kDgMaxIds];
+  if (wp_.enable && !win_w_.empty()) {
+    rank_predictions(g, ids, n, n_export, false);
+    n = 0;
+    for (const auto& c : cand_) {
+      if (!wp_.l1_cap || c.votes < wp_.l1_min_votes - 1e-6f) break;
+      const auto b = prediction_bucket(c.votes, c.rank);
+      if (wp_.l1_pmin > 0 && (bkt_hit_[b] + 1) / (bkt_n_[b] + 1) < wp_.l1_pmin) continue;
+      ranked[n++] = c.unit;
+    }
+    ids = ranked;
+  }
+  for (uint32_t i = 0; i < n; ++i)
+    if (ids[i] >= units(g)) return;  // legacy prediction validation owns invalid advice
+  prune_predictions(g, ids, n);
+  reclaim_lands();
+  for (uint32_t i = 0; i < n && !free_lands_.empty(); ++i) {
+    const auto k = key(g, ids[i]);
+    if (e_[k].home == Home::File && !e_[k].landing_error) enqueue_landing(k);
+  }
+}
+
 void DgCore::prefetch_landings(int g, const int32_t* ids, int n) {
   require(!reset_failed_, SS_E_BACKEND, "ss_dg_prefetch_landings: poisoned cache");
   require(g >= 0 && uint32_t(g) < gated() && n >= 0 && (!n || ids), SS_E_INVALID,
@@ -697,10 +799,17 @@ void DgCore::erase_landing(size_t i) {
   landing_.pop_back();
 }
 
-void DgCore::join_landing(size_t i) {
+void DgCore::join_landing(size_t i, const std::function<void()>& poll) {
   t_->promote_read(landing_[i].handle);
   const bool late = !t_->read_unit_done(landing_[i].handle);  // (a completed one: landed, not late)
   const auto t0 = std::chrono::steady_clock::now();
+  if (late && poll) {
+    // A prune can swap landing indices. The promoted demand handle stays owned.
+    const auto key = landing_[i].key;
+    void* handle = landing_[i].handle;
+    while (!t_->wait_slice(handle)) poll();
+    i = e_[key].landing_index;
+  }
   const bool ok = end_landing(i);  // (failed: the key is file-homed again and read below as any file miss)
   if (late) {
     st_.landing_wait_ns += uint64_t(
@@ -734,12 +843,14 @@ bool DgCore::end_landing(size_t i) {
   e_[r.key].prediction_bytes = unit_bytes_ - end.aborted_bytes - end.demanded;
   st_.landing_read_bytes += unit_bytes_ - end.aborted_bytes;
   st_.landing_aborted_bytes += end.aborted_bytes;
+  if (r.pruned && end.aborted_bytes) ++st_.landing_aborted_chunks;
   if (r.doomed || end.aborted) {  // its layer passed undemanded: never promoted (partial if aborted), its block free
     unland(r.key);
     ++st_.landing_expired_layer;
     return false;
   }
   e_[r.key].home = Home::Landed;
+  publish_tier(r.key);
   refresh_landed(r.key);
   return true;
 }
@@ -781,6 +892,7 @@ void DgCore::unland(uint32_t k) {
   x.land_age = 0;
   x.home = Home::File;
   --on_land_;
+  publish_tier(k);
   ++on_file_;
 }
 
@@ -1182,12 +1294,30 @@ void* DgCore::event() {
   return ev;
 }
 
+void DgCore::bind_tiers(uint8_t* tiers) {
+  tiers_ = tiers;
+  if (tiers_) for (uint32_t k = 0; k < keys_; ++k) publish_tier(k);
+}
+
+void DgCore::publish_tier(uint32_t k) {
+  if (!tiers_) return;
+  const auto h = e_[k].home;
+  const uint8_t tier = table_[k] >= 0 ? 0 : (h == Home::File || h == Home::Landing ? 2 : 1);
+#if defined(__GNUC__) || defined(__clang__)
+  __atomic_store_n(tiers_ + k, tier, __ATOMIC_RELEASE);
+#else
+  std::atomic_thread_fence(std::memory_order_release);
+  static_cast<volatile uint8_t*>(tiers_)[k] = tier;
+#endif
+}
+
 // Every write of the mirror marks its key: per gated layer, the range from its first to its last changed key since the
 // last upload. An upload writes only those ranges, so a layer none of whose entries changed (a held layer: its units
 // are never victims) is never rewritten while an engine kernel may read it. Unchanged keys inside a range get their
 // own (identical) value: the device table equals the mirror at every key after each upload.
 void DgCore::set_entry(uint32_t k, int32_t v) {
   table_[k] = v;
+  publish_tier(k);
   if (mut_ == kUnmarkedEntry) return;  // test-only: a write the next range upload would miss
   const uint32_t g = gated_of(k);
   mark_lo_[g] = std::min(mark_lo_[g], k);
@@ -1383,6 +1513,7 @@ int32_t DgCore::take_bank_slot(uint32_t g) {
 }
 
 void DgCore::begin_token(uint32_t seq, const std::vector<uint8_t>* run) {
+  require(!leased(), SS_E_INVALID, "decode: active arena lease");
   require(!reset_failed_, SS_E_BACKEND,
           "device-gated: the cache failed (a reset or a make_resident); close the poisoned context");
   require(!run || run->size() == gated(), SS_E_INVALID, "device-gated: the exported layers do not cover the gated layers");
@@ -1629,7 +1760,8 @@ bool DgCore::fetch_impl(uint32_t g, uint32_t unit, bool prefetch, bool budgeted,
     if (!pending_.empty()) ++st_.disk_overlapped;
     pending_.push_back({k, slot, stage, s, prefetch, bank, free_counted, h, entries_});
     st_.disk_max_in_flight = std::max<uint64_t>(st_.disk_max_in_flight, pending_.size());
-    set_entry(k, slot);  // the mirror now (as a synchronous fetch), the device's entry with the copy
+    // Keep the published tier at file until finish_pending submits the copy.
+    table_[k] = slot;  // write_entry marks the range at completion
   } else if (x.home == Home::Landed) {  // its landing block is free again once this copy's event completed
     if (!prefetch) {
       x.block = filter ? promote_block(repeat ? prior : 0) : warm_block();
@@ -1880,21 +2012,25 @@ void DgCore::serve_demand(uint32_t g, const uint32_t* ids, uint32_t n, uint64_t 
     }
   }
   // Give future hints spare readers only after this layer has issued its misses.
-  if (!pending_.empty() && on_reads) on_reads();
+  if (on_reads && (!pending_.empty() || !late_.empty())) on_reads();
   // Submit completed demand copies before waiting for a slow landing or earlier disk read.
   if (!late_.empty() || pending_.size() > 1)
     end_reads([this](const Pending& p) { return !p.prefetch && t_->read_unit_done(p.handle); });
-  for (uint32_t id : late_) miss(id);
+  for (uint32_t id : late_) {
+    const auto& x = e_[key(g, id)];
+    if (x.home == Home::Landing) join_landing(x.landing_index, on_reads);
+    miss(id);
+  }
   st_.covered += late_covered;  // (a repeated late miss: covered at its later occurrences, as any repeated miss)
   if (c_.landing_blocks && c_.landing_ttl == 0 && lm_g_ == kNone) {
     served_[g] = 1;
     expire_layer_landings(g, ids, n);
   }
   if (first_read != kNone) {  // every miss of the layer is issued first; then that one read ends, its copies enqueued,
-    drain_key(first_read);    // and the mark follows them
+    end_reads([first_read](const Pending& p) { return p.key == first_read; }, on_reads);
     t_->diag_mark(g, 2);
   }
-  drain_layer(g, ids, n);  // drain point: this layer's copies and entries (demand, routed prefetches)
+  drain_layer(g, ids, n, on_reads);  // drain point: this layer's copies and entries (demand, routed prefetches)
   if (mask) signal(g);     // enqueued before its ready
   if (diag_ && mask) t_->diag_mark(g, 1);
   if (capture_) for (uint32_t i = 0; i < n; ++i) {
@@ -2005,39 +2141,7 @@ void DgCore::serve_prediction_impl(uint32_t g_next, const uint32_t* pred, uint32
     // winpf: the window's row predictions ranked by weighted row votes, then by the best rank inside a row (the
     // predictor's order), then by unit (deterministic); the head is admitted under the l+1 cap, the vote floor, the
     // bucket precision floor, the generic budgets and the reserve.
-    const uint32_t rows = wp_.top_k ? n_export / wp_.top_k : 0;
-    if (!wp_.top_k || n_export % wp_.top_k != 0 || rows == 0 || n % rows != 0)
-      fail(SS_E_BACKEND, "winpf: gated layer " + std::to_string(g_next - 1) + " exported " + std::to_string(n_export) +
-                             " ids and " + std::to_string(n) + " predicted ids: not rows x top_k (" +
-                             std::to_string(wp_.top_k) + ") and rows x K");
-    const uint32_t per = n / rows;
-    cand_.clear();
-    for (uint32_t i = 0; i < n; ++i) {
-      if (pred[i] >= nu) {  // advice: dropped before any key is computed
-        ++st_.pred_invalid;
-        continue;
-      }
-      const uint32_t r = i / per, q = i % per;
-      bool dup = false;  // an id twice in one row votes once
-      for (uint32_t j = i - q; j < i && !dup; ++j) dup = pred[j] == pred[i];
-      if (dup) continue;
-      const float w = r < win_w_.size() ? win_w_[r] : 1.0f;
-      bool found = false;
-      for (Cand& c : cand_)
-        if (c.unit == pred[i]) {
-          c.votes += w;
-          c.rank = std::min(c.rank, q);
-          found = true;
-          break;
-        }
-      if (!found) cand_.push_back({w, q, pred[i]});
-    }
-    st_.predicted += cand_.size();
-    std::sort(cand_.begin(), cand_.end(), [](const Cand& a, const Cand& b) {
-      if (a.votes != b.votes) return a.votes > b.votes;
-      if (a.rank != b.rank) return a.rank < b.rank;
-      return a.unit < b.unit;
-    });
+    rank_predictions(g_next, pred, n, n_export, true);
     pred_.clear();
     for (const Cand& c : cand_) pred_.push_back(c.unit);
     pred_layer_ = g_next;
@@ -2053,7 +2157,7 @@ void DgCore::serve_prediction_impl(uint32_t g_next, const uint32_t* pred, uint32
       // landings on: a file-homed candidate lands (priced as a prefetch; outside l1_cap and the budgets)
       const bool lands = c_.landing_blocks && file_homed(e_[key(g_next, c.unit)].home);
       if (!lands && !c_.disk_prefetch && e_[key(g_next, c.unit)].home == Home::File) continue;  // demand only
-      const uint32_t b = uint32_t(std::min(4L, std::lround(c.votes))) * 3u + (c.rank <= 1 ? 0u : c.rank <= 3 ? 1u : 2u);
+      const uint32_t b = prediction_bucket(c.votes, c.rank);
       if (wp_.l1_pmin > 0 && (bkt_hit_[b] + 1) / (bkt_n_[b] + 1) < wp_.l1_pmin && ++explore_ % 64u != 0) {
         ++st_.l1_priced_out;
         continue;
@@ -2926,7 +3030,7 @@ DgCore::ResidentResult DgCore::make_resident(uint32_t g, const std::vector<uint3
   // Ring transfers borrow the boundary reserve and recycle only prompt slots.
   // Promotion selects separate clean victims after successful transfers.
   const uint32_t reserve = c_.prefill_ring ? 0 : c_.spare_target;
-  const uint64_t cap = uint64_t(c_.persistent_slots) - reserve;
+  const uint64_t cap = bank_first_ - borrowed_ - std::min(reserve, bank_first_ - borrowed_);
   require(ids.size() + n_other <= cap, SS_E_CAPACITY,
           "ss_dg_make_resident: " + std::to_string(ids.size()) + " units of gated layer " + std::to_string(g) + " + " +
               std::to_string(n_other) + " other kept units + the spare target " + std::to_string(reserve) +
@@ -3494,6 +3598,7 @@ DgRoundOut DgCore::round(const DgRoundIn& in, const std::vector<uint32_t>& kept_
       const int32_t b = y.block;
       y.block = -1;
       y.home = Home::File;
+      publish_tier(p);
       ++on_file_;
       ++r.dropped_to_file;
       return b;
@@ -3518,6 +3623,7 @@ DgRoundOut DgCore::round(const DgRoundIn& in, const std::vector<uint32_t>& kept_
     Entry& x = e_[rd.key];
     --on_file_;
     x.home = Home::Host;
+    publish_tier(rd.key);
     x.block = rd.block;
     hpush(rd.key);  // the most recently homed
     ++r.promoted_to_pinned;
@@ -3608,6 +3714,7 @@ DgRoundOut DgCore::round(const DgRoundIn& in, const std::vector<uint32_t>& kept_
         const int32_t b = y.block;
         y.block = -1;
         y.home = Home::File;
+        publish_tier(p);
         ++on_file_;
         ++r.dropped_to_file;
         void* h = nullptr;
@@ -3658,6 +3765,71 @@ void DgCore::seed_round_counts(const std::vector<uint32_t>& keys, const std::vec
             "ss_dg_round_seed_counts: counts must be finite and >= 0");
   }
   for (size_t i = 0; i < keys.size(); ++i) rs_[keys[i]] = double(counts[i]);
+}
+
+// Only part zero is exposed. Reserve the same slot numbers across all parts.
+uint32_t DgCore::borrow_arena_tail(uint64_t minimum) {
+  require(!reset_failed_ && !leased() && minimum && !range_uploads_, SS_E_INVALID,
+          "borrow: invalid request, held layers or outstanding lease");
+  const auto stride = t_->part_bytes(0);
+  require(stride != 0, SS_E_INVALID, "borrow: empty first part");
+  const uint64_t count = 1 + (minimum - 1) / stride;
+  require(count <= bank_first_, SS_E_CAPACITY, "borrow: exceeds persistent arena");
+  const auto cut = bank_first_ - uint32_t(count);
+  try {
+    drain_pending();
+    drain_copies();
+    for (const auto& w : wbs_) t_->event_sync(w.done);
+    collect();
+  } catch (...) {
+    reset_failed_ = true;
+    throw;
+  }
+  std::vector<int32_t> low;
+  for (auto s : free_slots_) if (uint32_t(s) < cut) low.push_back(s);
+  std::vector<uint32_t> tail;
+  for (uint32_t k = 0; k < keys_; ++k)
+    if (e_[k].slot >= int32_t(cut)) tail.push_back(k);
+  auto must_move = [&](uint32_t k) {
+    return fixed(k) || e_[k].home != Home::Device || (!e_[k].backed && !c_.disk_tier);
+  };
+  std::stable_sort(tail.begin(), tail.end(), [&](uint32_t a, uint32_t b) {
+    if (must_move(a) != must_move(b)) return must_move(a);
+    return e_[a].hits > e_[b].hits;
+  });
+  require(tail.size() <= low.size() || !must_move(tail[low.size()]), SS_E_CAPACITY,
+          "borrow: insufficient free slots to preserve exclusive residents");
+  low.reserve(bank_first_);  // return never needs an allocation
+  try {
+    for (auto k : tail) {
+      auto& x = e_[k];
+      if (!low.empty()) {
+        t_->d2d(x.slot, low.back());
+        x.slot = low.back();
+        low.pop_back();
+      } else {
+        unlink(k);
+        --on_device_;
+        if (!x.backed) count_clean();
+        to_lower(k);
+      }
+      set_entry(k, x.slot);
+    }
+    upload();
+    free_slots_.swap(low);
+    borrowed_ = uint32_t(count);
+    return cut;
+  } catch (...) {
+    reset_failed_ = true;
+    throw;
+  }
+}
+
+void DgCore::return_arena_tail() {
+  require(leased(), SS_E_INVALID, "return: no active lease");
+  for (uint32_t s = bank_first_; s > bank_first_ - borrowed_; --s)
+    free_slots_.push_back(int32_t(s - 1));
+  borrowed_ = 0;
 }
 
 void DgCore::drain() {
@@ -3734,6 +3906,7 @@ bool DgCore::same_open_state(const DgCore& b) const {
 }
 
 void DgCore::reset_open() {
+  require(!leased(), SS_E_INVALID, "reset: active arena lease");
   require(!reset_failed_, SS_E_BACKEND,
           "device-gated: the cache failed (a reset or a make_resident); close the poisoned context");
   require(open_e_.size() == keys_, SS_E_INVALID, "device-gated: reset before place");
@@ -3840,6 +4013,7 @@ void DgCore::reset_open() {
     reset_score();  // scored eviction's learning state, as winpf's: the open state (the profile's counts, if any)
     uploaded_valid_ = false;  // the open's table goes up whole below (also when that upload fails)
     std::copy(open_table_.begin(), open_table_.end(), table_.begin());
+    bind_tiers(tiers_);
     free_slots_ = open_free_slots_;
     free_blocks_ = open_free_blocks_;
     head_ = open_head_;
@@ -4090,6 +4264,8 @@ void DgCore::check() const {
   for (int32_t b : free_blocks_)
     if (b < 0 || uint32_t(b) >= c_.blocks) broken("a staging buffer in the free blocks");
   if (pending_.size() > std::max<uint32_t>(c_.disk_queue, 1)) broken("more file reads in flight than the queue depth");
+  for (uint32_t s = bank_first_ - borrowed_; s < bank_first_; ++s)
+    take(slot_used, int32_t(s), "leased slot");
   for (int32_t s : free_slots_) {
     if (uint32_t(s) >= bank_first_) broken("a bank slot in the free list");
     take(slot_used, s, "free slot");

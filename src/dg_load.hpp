@@ -267,6 +267,7 @@ class DgReadPool {
   // A maintenance drain waits without reclassifying speculative traffic.
   uint64_t wait(void* handle, End* end = nullptr, bool demand = true);
   void promote(void* handle);
+  bool wait_slice(void* handle);
   bool done(void* handle);  // finished (wait would not block)
   // A landing read in the landing queue (never started, or yielded part-way) is removed: true, and the handle is gone
   // (never waited for; nothing writes into its destination any more; `end`: a part-way one's bytes not read and its

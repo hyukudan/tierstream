@@ -55,6 +55,12 @@ class Immediate final : public DgTransport {
     block_[size_t(block)] = int32_t(key);
     ++file_reads;
   }
+  std::atomic<bool> blocked{false}, polling{false};
+  bool wait_slice(void*) override {
+    polling = true;
+    std::this_thread::yield();
+    return !blocked.load();
+  }
   std::atomic<bool> idle{true};
   std::atomic<uint32_t> issued{0};
   bool disk_idle() override { return idle.load(); }
@@ -524,6 +530,35 @@ TEST(dg_service_layer_tokens) {
 
 // Layer tokens on the three-tier placement: random rounds with file-homed units (reads synchronous, in flight, with
 // an inclusive share), wb_defer on and off; every read exact, the core consistent at every boundary.
+TEST(dg_shadow_probe_pipeline_test) {
+  Rig r(std::chrono::milliseconds(5000), 8, false, false, false, false, 12, 2, 4);
+  uint32_t ids[4] = {};
+  for (uint32_t g : {2u, 3u}) {
+    while (ids[g] < Rig::U && r.core->home(r.core->key(g, ids[g])) != DgCore::Home::File) ++ids[g];
+    CHECK(ids[g] < Rig::U);
+  }
+  r.t->blocked = true;
+  r.seq = 1;
+  r.svc->begin(r.seq);
+  for (uint32_t g : {0u, 1u})
+    if (r.do_export(g, {0}, 0, r.seq)) CHECK(r.do_wait(g));
+  r.do_export(2, {ids[2]}, 1, r.seq);
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (!r.t->polling && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+  CHECK(r.t->polling.load());
+  r.do_predict(2, {ids[3]});
+  while (!r.t->issued && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+  CHECK_EQ(r.t->issued.load(), 1u);
+  CHECK_EQ(ts::dg_load_acquire(&r.ready[2]), 0u);
+  r.t->blocked = false;
+  CHECK(r.do_wait(2));
+  if (r.do_export(3, {ids[3]}, 0, r.seq)) CHECK(r.do_wait(3));
+  CHECK(r.do_read(3, {ids[3]}));
+  CHECK_EQ(int(r.svc->wait_terminal(1, std::chrono::seconds(5))), int(DgService::kServed));
+  r.core->end_token({});
+  r.core->check();
+}
+
 TEST(dg_service_rolling_two_horizons) {
   for (bool multipart : {false, true}) {
     Rig r(std::chrono::milliseconds(5000), 8, false, false, false, false, 12, 2, 4);

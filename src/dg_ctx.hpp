@@ -40,6 +40,9 @@ class DgCtx {
   virtual void reset_open() = 0;
   virtual void seed(int layer, const int32_t* units, int n) = 0;
   virtual void keep(int g, const int32_t* ids, int n) = 0;
+  virtual void prune_landings(int g, const int32_t* keep, int n) = 0;
+  virtual void borrow_arena_tail(uint64_t minimum, void** ptr, uint64_t* bytes, uint32_t* slots) = 0;
+  virtual void return_arena_tail() = 0;
   virtual void prefetch_landings(int g, const int32_t* ids, int n) = 0;
   virtual void make_resident(int g, const int32_t* ids, int n) = 0;
   // Placement rounds (ss.h SS_DG_ROUNDS): between tokens; the cancellation from any thread.

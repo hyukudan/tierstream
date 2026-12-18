@@ -71,7 +71,7 @@ struct DgLayout {
   // seq, abort, err_count, err_code, err_aux, any_miss[G], unit_base[G + 1], absent_err
   // seq, abort, err_count, err_code, err_aux, any_miss[G], unit_base[G + 1], absent_err, then the layer tokens'
   // any_miss[kDgMaxParts]
-  static uint64_t ctl_words(uint32_t gated) { return 5ull + gated + (uint64_t(gated) + 1) + 1 + kDgMaxParts; }
+  static uint64_t ctl_words(uint32_t gated) { return 5ull + 3ull * gated + (uint64_t(gated) + 1) + 1 + kDgMaxParts; }
 };
 
 // Bytes of the mapped control area for G gated layers (64-byte aligned arrays).
@@ -101,7 +101,7 @@ uint64_t dg_table_and_diag_bytes(const DgLayout& x, bool diag);
 // allocated (0 without a file tier). Throws SS_E_INVALID on overflow.
 DgHostBytes dg_host_bytes(uint32_t gated, uint64_t unit_bytes, uint64_t part_max, uint64_t max_align,
                           uint64_t staging_request, uint32_t disk_queue, uint32_t disk_staging,
-                          uint32_t landing_blocks = 0);
+                          uint32_t landing_blocks = 0, uint64_t keys = 0);
 // The read locations (directories) serving the gated sources' bytes: the most over the sources a gated layer's parts
 // read of stripe_locations (the primary plus each weight_dirs directory holding that source's stripe manifest; 1 = not
 // striped). Directories, not volumes: two directories on one drive count twice. A stat per directory, before any

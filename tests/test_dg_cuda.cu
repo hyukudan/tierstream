@@ -9,6 +9,7 @@
 #include <cuda_runtime.h>
 #include <atomic>
 #include "tierstream/dg_matrix.h"
+#include "tierstream/transient_arena_lease.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -2108,6 +2109,56 @@ TEST(dg_cuda_disk_queue_auto) {
     CHECK(j.find(automatic ? "\"disk_locations\":1" : "\"disk_locations\":0") != std::string::npos);
     CHECK(j.find("\"staging\":8") != std::string::npos);
   }
+}
+
+TEST(dg_shadow_file_misses) {
+  Rig r("misscount", 16, 4, 4, 10000, true, sstest::dg_production_options, nullptr, true, 64,
+        sstest::dg_production_tiers);
+  if (!r.c) return;
+  CHECK_EQ(r.token(false, false, nullptr, -1, {0, 16, 17, 17}), 0);
+  uint32_t file = 0, total = 0;
+  CU(cudaMemcpy(&file, r.v.file_misses, sizeof file, cudaMemcpyDeviceToHost));
+  CU(cudaMemcpy(&total, r.v.total_misses, sizeof total, cudaMemcpyDeviceToHost));
+  CHECK_EQ(file, 1u);
+  CHECK_EQ(total, 2u);
+  CHECK_EQ(r.token(false, false, nullptr, -1, {0}), 0);
+  CU(cudaMemcpy(&file, r.v.file_misses, sizeof file, cudaMemcpyDeviceToHost));
+  CHECK_EQ(file, 0u);
+}
+
+TEST(dg_arena_borrow_test) {
+  Rig r("arenalease", 16, 4, 4, 10000, true, [](ss_options& o) {
+    sstest::dg_production_options(o);
+    o.dg_landing_blocks = 8;
+  }, nullptr, true, 64, sstest::dg_production_tiers);
+  if (!r.c) return;
+  const int32_t ids[] = {17, 19, 21};
+  CHECK_OK(ts_dg_prefetch_landings(r.c, 0, ids, 3));
+  CHECK_OK(ts_dg_prune_landings(r.c, 0, ids, 1));
+  CHECK(ts_dg_prune_landings(r.c, 0, nullptr, 1) != TS_OK);
+  {
+    ts::TransientArenaLease lease, other;
+    CHECK(lease.borrow(r.c, UINT64_MAX) != TS_OK);
+    CHECK_OK(lease.borrow(r.c, 27 * r.v.parts[0].stride + 1));
+    CHECK_EQ(lease.slots(), 28u);
+    CHECK(other.borrow(r.c, 1) != TS_OK);
+    CHECK(ss_begin(r.c, nullptr, 0) != SS_OK);
+    CHECK(ss_dg_reset_open(r.c) != SS_OK);
+    auto* p = lease.allocate(lease.bytes(), 1);
+    CHECK(p != nullptr);
+    CHECK(!lease.allocate(1));
+    CU(cudaMemset(p, 0xa5, size_t(lease.bytes())));
+    CHECK_OK(ss_dg_make_resident(r.c, 0, ids, 3));
+    CHECK_OK(ss_dg_keep(r.c, 0, nullptr, 0));
+    CHECK_OK(ss_test_dg_check(r.c));
+    std::vector<uint8_t> scratch(size_t(lease.bytes()));
+    CU(cudaMemcpy(scratch.data(), p, scratch.size(), cudaMemcpyDeviceToHost));
+    CHECK(std::all_of(scratch.begin(), scratch.end(), [](uint8_t b) { return b == 0xa5; }));
+  }
+  CHECK(ts_dg_return_arena_tail(r.c) != TS_OK);
+  CHECK_OK(ss_test_dg_check(r.c));
+  CHECK_EQ(r.token(false, false, nullptr, -1, {17, 19, 21, 15}), 0);
+  CHECK_OK(ss_dg_reset_open(r.c));
 }
 
 TEST(dg_cuda_prefetch_landings) {

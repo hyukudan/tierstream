@@ -68,11 +68,12 @@ __global__ void begin_kernel(Dev d) {
 }
 
 __global__ __launch_bounds__(64) void export_kernel(Dev d, uint32_t g, const int32_t* ids, uint32_t n, uint32_t n_pred) {
-  __shared__ unsigned long long mask;
+  __shared__ unsigned long long mask, unique, file;
+  __shared__ uint32_t routed[64];
   __shared__ uint32_t bad;
   const uint32_t t = threadIdx.x;
   if (t == 0) {
-    mask = 0ull;
+    mask = unique = file = 0ull;
     bad = 0u;
   }
   __syncthreads();
@@ -80,6 +81,7 @@ __global__ __launch_bounds__(64) void export_kernel(Dev d, uint32_t g, const int
   const uint32_t base = d.unit_base[g], units = d.unit_base[g + 1] - base;
   if (t < n) {
     const uint32_t id = uint32_t(ids[t]);
+    routed[t] = id;
     d.rec[g].ids[t] = id;
     if (id >= units)
       atomicExch(&bad, 1u);  // never looked up; the service fails the token too
@@ -87,7 +89,22 @@ __global__ __launch_bounds__(64) void export_kernel(Dev d, uint32_t g, const int
       atomicOr(&mask, 1ull << t);
   }
   __syncthreads();
+  // Preserve the occurrence mask for demand. Count each missed key only once,
+  // even when a concurrent promotion changes its slot between two lookups.
+  if (mask & (1ull << t)) {
+    bool first = true;
+    for (uint32_t j = 0; j < t; ++j)
+      if ((mask & (1ull << j)) && routed[j] == routed[t]) first = false;
+    if (first) {
+      atomicOr(&unique, 1ull << t);
+      const volatile uint8_t* tier = d.tier_of + base + routed[t];
+      if (*tier == 2) atomicOr(&file, 1ull << t);
+    }
+  }
+  __syncthreads();
   if (t == 0) {
+    d.file_misses[g] = uint32_t(__popcll(file));
+    d.total_misses[g] = uint32_t(__popcll(unique));
     if (bad) set_error(d, kDgBadId, g);
     DgRecord& r = d.rec[g];
     r.n_ids = n;

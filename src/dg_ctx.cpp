@@ -123,6 +123,10 @@ class DeviceTransport final : public DgTransport {
   }
   void set_flush_ready(bool on) override { flush_ready_ = on; }
   // No DMA streams. File completion precedes publication on the service thread.
+  uint64_t* generation = nullptr;
+  void payload_written() {
+    if (generation) __atomic_add_fetch(generation, uint64_t(1), __ATOMIC_RELEASE);
+  }
   void write_entry(Stream, uint32_t key, int32_t v) override {
     dg_store_release(reinterpret_cast<uint32_t*>(slot_of_ + key), uint32_t(v));
   }
@@ -141,9 +145,11 @@ class DeviceTransport final : public DgTransport {
   }
   void h2d(Stream, int32_t slot, int32_t block) override {
     // Disk stages are logical queue indices only. Reset scratch and explicit landings are real host buffers.
-    if (block >= 0 && uint32_t(block) < x_.S) return;
-    for (uint32_t p = 0; p < parts(); ++p)
-      std::memcpy(payload(slot, p), host_block(block) + x_.part_offset[p], size_t(part_bytes(p)));
+    if (block < 0 || uint32_t(block) >= x_.S) {
+      for (uint32_t p = 0; p < parts(); ++p)
+        std::memcpy(payload(slot, p), host_block(block) + x_.part_offset[p], size_t(part_bytes(p)));
+    }
+    payload_written();
   }
   void d2h_part(Stream, int32_t slot, int32_t block, uint32_t p) override {
     std::memcpy(host_block(block) + x_.part_offset[p], payload(slot, p), size_t(part_bytes(p)));
@@ -154,6 +160,7 @@ class DeviceTransport final : public DgTransport {
   void d2d(int32_t src, int32_t dst) override {
     for (uint32_t p = 0; p < parts(); ++p)
       std::memmove(payload(dst, p), payload(src, p), size_t(part_bytes(p)));
+    payload_written();
   }
   void h2h(int32_t src, int32_t dst) override {
     std::memmove(host_block(dst), host_block(src), size_t(x_.unit_bytes));
@@ -361,6 +368,7 @@ class DeviceTransport final : public DgTransport {
     *demanded = end.demanded;
     return ns;
   }
+  bool wait_slice(void* handle) override { return !pool || pool->wait_slice(handle); }
   bool read_unit_done(void* handle) override { return !pool || pool->done(handle); }
   // landings: the same read on the pool's landing queue (behind every demand read not started yet), in chunks that
   // yield to demand reads (landing_steps) or whole
@@ -591,6 +599,7 @@ class DeviceDgCtx final : public DgCtx {
 
   void begin(const uint32_t* rows, int n_layers) override { begin(rows, n_layers, 0, 0); }
   void begin(const uint32_t* rows, int n_layers, uint32_t lm_g, uint32_t lm_parts) {
+    require(!core_->leased(), SS_E_INVALID, "ss_begin: outstanding arena lease");
     require(!in_token_, SS_E_INVALID, "ss_begin: a gated token is already open (call ss_end)");
     if (rows)
       require(n_layers == int(d_.layers.size()), SS_E_INVALID, "ss_begin: rows_per_layer must cover every layer");
@@ -801,6 +810,7 @@ class DeviceDgCtx final : public DgCtx {
   }
 
   void reset_open() override {
+    require(!core_->leased(), SS_E_INVALID, "reset: outstanding arena lease");
     require(!in_token_, SS_E_INVALID, "ss_dg_reset_open: between tokens only");
     require(!poisoned_, SS_E_BACKEND, "ss_dg_reset_open: poisoned context");
     // ss_end has returned service ownership; at open the service has not been given a token yet.
@@ -890,15 +900,52 @@ class DeviceDgCtx final : public DgCtx {
     matrix_callback = callback;
     matrix_user = user;
   }
+  void prune_landings(int g, const int32_t* keep, int n) override {
+    require_boundary();
+    require(n >= 0 && (!n || keep), SS_E_INVALID, "prune: invalid list");
+    std::vector<uint32_t> ids;
+    for (int i = 0; i < n; ++i) ids.push_back(uint32_t(keep[i]));
+    core_->prune_predictions(uint32_t(g), ids.data(), uint32_t(n));
+  }
+
+  void borrow_arena_tail(uint64_t minimum, void** ptr, uint64_t* bytes, uint32_t* slots) override {
+    require_boundary();
+    require(!steps_.any_held(), SS_E_INVALID, "borrow: held layers");
+    ss_dg_device_view view{};
+    device_view(&view);
+    try {
+      const auto cut = core_->borrow_arena_tail(minimum);
+      *slots = x_.persistent_slots - cut;
+      *bytes = *slots * view.parts[0].stride;
+      *ptr = at(view.parts[0].base, cut * view.parts[0].stride);
+    } catch (...) {
+      if (core_->poisoned()) poisoned_ = true;
+      throw;
+    }
+  }
+
+  void return_arena_tail() override {
+    require_boundary();
+    require(!steps_.any_held(), SS_E_INVALID, "return: held layers");
+    core_->return_arena_tail();
+#ifdef TS_DG_HIP
+    transport_->payload_written();
+#endif
+  }
+
   void prefetch_landings(int g, const int32_t* ids, int n) override {
-    require(!in_token_, SS_E_INVALID, "ss_dg_prefetch_landings: between tokens only");
-    require(!poisoned_, SS_E_BACKEND, "ss_dg_prefetch_landings: poisoned context");
+    require_boundary();
+    core_->prefetch_landings(g, ids, n);
+  }
+
+  void require_boundary() {
+    require(!in_token_, SS_E_INVALID, "DG boundary: between tokens only");
+    require(!poisoned_, SS_E_BACKEND, "DG boundary: poisoned context");
     require(!device_busy_ && dg_load_acquire(m_.done) == seq_ && dg_load_acquire(m_.began) == seq_, SS_E_BACKEND,
-            "ss_dg_prefetch_landings: device sequence desync");
+            "DG boundary: device sequence desync");
     const auto state = svc_->wait_terminal(seq_, std::chrono::milliseconds(0));
     require(seq_ ? state == DgService::kServed : state == DgService::kIdle, SS_E_BACKEND,
-            "ss_dg_prefetch_landings: service does not have terminal ownership");
-    core_->prefetch_landings(g, ids, n);
+            "DG boundary: service does not have terminal ownership");
   }
 
   void make_resident(int g, const int32_t* ids, int n) override {
@@ -1040,6 +1087,12 @@ class DeviceDgCtx final : public DgCtx {
     v->guard_slot = x_.guard_slot;
     v->slots = x_.slots;
     v->slot_of = slot_of_;
+    v->tier_of = dev_.tier_of;
+    v->file_misses = dev_.file_misses;
+    v->total_misses = dev_.total_misses;
+#ifdef TS_DG_HIP
+    v->arena_write_gen = transport_->generation;
+#endif
     v->unit_base = dev_.unit_base;
     v->abort = dev_.abort;
 #ifdef TS_DG_HIP
@@ -1284,6 +1337,8 @@ class DeviceDgCtx final : public DgCtx {
     out->landing_skipped_passed = a.landing_skipped_passed;
     out->landing_yields = a.landing_yields;
     out->landing_aborted_bytes = a.landing_aborted_bytes;
+    out->landing_pruned = a.landing_pruned;
+    out->landing_aborted_chunks = a.landing_aborted_chunks;
     out->bank_kept = a.bank_kept;
     out->cuda_module_loading = module_loading_;  // (a property of the open: never reset)
     out->disk_queue_resolved = x_.disk_queue;  // (properties of the open: SS_DG_DISK_QUEUE_AUTO resolved, dg_layout)
@@ -1554,6 +1609,8 @@ class DeviceDgCtx final : public DgCtx {
     d.landing_expired_layer = a.landing_expired_layer - b.landing_expired_layer;
     d.landing_skipped_passed = a.landing_skipped_passed - b.landing_skipped_passed;
     d.landing_yields = a.landing_yields - b.landing_yields;
+    d.landing_pruned = a.landing_pruned - b.landing_pruned;
+    d.landing_aborted_chunks = a.landing_aborted_chunks - b.landing_aborted_chunks;
     d.landing_aborted_bytes = a.landing_aborted_bytes - b.landing_aborted_bytes;
     d.bank_kept = a.bank_kept - b.bank_kept;
     d.bank_keep_drops = a.bank_keep_drops - b.bank_keep_drops;
@@ -1705,6 +1762,8 @@ class DeviceDgCtx final : public DgCtx {
         {"landing_expired_layer", s.landing_expired_layer},
         {"landing_skipped_passed", s.landing_skipped_passed},
         {"landing_yields", s.landing_yields},
+        {"landing_pruned", s.landing_pruned},
+        {"landing_aborted_chunks", s.landing_aborted_chunks},
         {"landing_aborted_bytes", s.landing_aborted_bytes},
         {"score_fallbacks", s.score_fallbacks},
         {"scored_victims", s.scored_victims},
@@ -1991,7 +2050,7 @@ class DeviceDgCtx final : public DgCtx {
 #ifdef TS_DG_HIP
       void* gpu = nullptr;
       const auto bytes = size_t(uint64_t(x_.slots) * pb);
-      if (o_.direct_io) a = io_alloc(bytes, hip_slot_mem(), &gpu, "HIP direct arena");
+      if (o_.direct_io) a = io_alloc(bytes, hipHostMallocMapped | hipHostMallocNonCoherent, &gpu, "HIP direct arena");
       else {
         mapped_alloc(&a, bytes, hip_slot_mem(), "HIP arena");
         gpu = a;
@@ -2025,6 +2084,8 @@ class DeviceDgCtx final : public DgCtx {
     dev_.any_miss = ctl_ + 5;
     dev_.absent_err = ctl_ + 5 + G + (G + 1);  // design rev 3.4 §11.3
     dev_.lm_any_miss = ctl_ + 5 + G + (G + 1) + 1;  // [kDgMaxParts], the last control words
+    dev_.file_misses = dev_.lm_any_miss + kDgMaxParts;
+    dev_.total_misses = dev_.file_misses + G;
     dev_.n_gated = G;
     uint32_t* ub = ctl_ + 5 + G;
 #ifdef TS_DG_HIP
@@ -2066,10 +2127,13 @@ class DeviceDgCtx final : public DgCtx {
     carve(off, uint64_t(G) * 4, &m_.ready, &dev_.ready);
     uint32_t* words_h = nullptr;
     uint32_t* words_d = nullptr;
-    carve(off, 7 * 4, &words_h, &words_d);
+    carve(off, 10 * 4, &words_h, &words_d);
     carve(off, uint64_t(kDgMaxParts) * sizeof(DgRecord), &m_.lm_rec, &dev_.lm_rec);
     carve(off, uint64_t(kDgMaxParts) * 4, &m_.lm_flag, &dev_.lm_flag);
     carve(off, uint64_t(kDgMaxParts) * 4, &m_.lm_ready, &dev_.lm_ready);
+    uint8_t* tiers = reinterpret_cast<uint8_t*>(at(mh, off));
+    dev_.tier_of = reinterpret_cast<const uint8_t*>(at(md, off));
+    off += x_.keys;
     require(off <= x_.mapped_bytes, SS_E_BACKEND, "device-gated: mapped layout (internal)");
     m_.done = words_h;
     m_.err_code = words_h + 1;
@@ -2305,6 +2369,10 @@ class DeviceDgCtx final : public DgCtx {
     order.insert(order.end(), x_.residents.begin(), x_.residents.end());
     for (uint32_t k = 0; k < x_.keys; ++k) order.push_back(k);
     core_->place(order, x_.disk_tier ? &x_.disk : nullptr, x_.fixed_keys);
+    core_->bind_tiers(tiers);
+#ifdef TS_DG_HIP
+    transport_->generation = reinterpret_cast<uint64_t*>(words_h + 8);
+#endif
     if (o_.dg_prior_len) {  // winpf: validated and copied now, before the service starts (ss.h: Window prefetch)
       require(o_.dg_prior != nullptr, SS_E_INVALID, "device-gated: dg_prior_len > 0 with a null dg_prior");
       core_->set_prior(parse_hint_prior(o_.dg_prior, o_.dg_prior_len, d_, x_.gated));

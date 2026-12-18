@@ -6930,6 +6930,57 @@ std::vector<uint64_t> landing_counts(const ts::DgStats& s) {
 
 }  // namespace
 
+TEST(dg_arena_tail_exclusive) {
+  ResRig r({24, 24}, 24, 8, 8);
+  const auto stride = r.t->part_bytes(0);
+  const auto before = r.state();
+  bool refused = false;
+  try {
+    r.core->borrow_arena_tail(9 * stride);
+  } catch (const ts::Error&) {
+    refused = true;
+  }
+  CHECK(refused);
+  CHECK(r.state() == before);
+  CHECK_EQ(r.core->borrow_arena_tail(8 * stride), 24u);
+  CHECK_EQ(r.core->free_slots(), 0u);
+  r.verify();
+  r.core->return_arena_tail();
+  CHECK_EQ(r.core->free_slots(), 8u);
+  r.verify();
+}
+
+TEST(dg_prune_landings_test) {
+  const auto disk = land_disk();
+  ResRig r({24, 24, 24}, 24, 8, 8, false, &disk, 4, 3, 0u, land_tweak(4));
+  r.t->set_async_reads(true, 7);
+  r.t->set_abort_unlanded(true);
+  r.t->queue_reads({28, 48});
+  r.t->hold_reads({31});
+  std::vector<uint8_t> tiers(72);
+  r.core->bind_tiers(tiers.data());
+  const int32_t ids[] = {4, 5, 7}, other = 0;
+  const uint32_t keep = 5;
+  r.core->prefetch_landings(1, ids, 3);
+  r.core->prefetch_landings(2, &other, 1);
+  r.core->prune_predictions(1, &keep, 1);
+  CHECK_EQ(r.t->cancelled().size(), 1u);
+  CHECK_EQ(r.t->aborts(), 1u);
+  CHECK_EQ(r.core->landing_free(), 1u);
+  r.core->poll_reads();
+  CHECK_EQ(r.core->stats().landing_pruned, 2u);
+  CHECK_EQ(r.core->stats().landing_aborted_chunks, 1u);
+  CHECK_EQ(tiers[28], 2u);
+  CHECK_EQ(tiers[29], 1u);
+  CHECK_EQ(tiers[31], 2u);
+  CHECK(r.core->home(48) == DgCore::Home::Landing);
+  r.core->make_resident(1, {4, 5, 7}, {});
+  CHECK_EQ(r.core->stats().mkres_file_reads, 2u);
+  CHECK_EQ(tiers[31], 0u);
+  r.core->bind_tiers(nullptr);
+  r.verify();
+}
+
 TEST(dg_prefetch_landings_join_only_requested) {
   const auto disk = land_disk();
   ResRig r({24, 24, 24}, 24, 8, 8, false, &disk, 4, 3, 0u, land_tweak(3));

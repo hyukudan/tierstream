@@ -120,6 +120,8 @@ class DgTransport {
   // Landings (dg_landing_blocks): the same verified read into landing block `block` (blocks + disk_staging + i), queued
   // behind every demand read the transport has not started yet. Ended and queried as read_unit_begin's handles (an
   // end of one still queued starts it first). Default: read_unit_begin.
+  // Transports without timed waits fall through to the normal blocking join.
+  virtual bool wait_slice(void*) { return true; }
   virtual bool disk_idle() { return true; }
   virtual uint64_t finish_slot_read(void* handle, uint64_t* demanded) {
     (void)demanded;
@@ -326,6 +328,7 @@ struct DgStats {
   // Completed payload, classified at fragment dispatch. Inherited is a
   // subset of prediction bytes, never additional traffic.
   uint64_t demand_bytes = 0, useful_pred_bytes = 0, wasted_pred_bytes = 0, partial_inherited_bytes = 0;
+  uint64_t landing_pruned = 0, landing_aborted_chunks = 0;
   uint64_t landing_dropped_full = 0, landing_read_bytes = 0, landing_failed = 0;
   // landing reads not running (never started, or yielded part-way), cancelled at a boundary, a drain, a reset,
   // destruction or (landing_ttl 0) their target layer (back to their file, no further read; the reads already running
@@ -528,6 +531,12 @@ class DgCore {
   uint32_t policy() const { return c_.scored ? (c_.scored_auto ? 2u : 1u) : 0u; }
   // Between tokens: HOST keys into free slots (no eviction, no bank), synchronously. Returns how many moved.
   uint32_t seed(const std::vector<uint32_t>& keys);
+  void prune_predictions(uint32_t g, const uint32_t* keep, uint32_t n);
+  void predict_landings(uint32_t g, const uint32_t* ids, uint32_t n, uint32_t n_export);
+  uint32_t borrow_arena_tail(uint64_t minimum);
+  void return_arena_tail();
+  bool leased() const { return borrowed_ != 0; }
+  void bind_tiers(uint8_t* tiers);
   void prefetch_landings(int g, const int32_t* ids, int n);
 
   // Between tokens (ss_dg_make_resident): every unit of gated layer g in `units` (distinct, in range) on the device
@@ -797,11 +806,11 @@ class DgCore {
     uint64_t entry;  // the public call that began it (entries_)
   };
   void drain_pending(size_t n = SIZE_MAX);
-  void end_reads(const std::function<bool(const Pending&)>& pick);
+  void end_reads(const std::function<bool(const Pending&)>& pick, const std::function<void()>& poll = {});
   void drain_through(const std::function<bool(const Pending&)>& f);  // the records f accepts (only those)
   void drain_demand();               // every demand record
   void drain_key(uint32_t k);        // k's record
-  void drain_layer(uint32_t g, const uint32_t* ids, uint32_t n);  // every demand record, layer g's routed prefetches
+  void drain_layer(uint32_t g, const uint32_t* ids, uint32_t n, const std::function<void()>& poll);  // every demand record, layer g's routed prefetches
   void enter();                      // a public entry point: counted, the demand records drained
   void undo_pending(const Pending& p);
   void finish_pending(const Pending& p);
@@ -844,7 +853,7 @@ class DgCore {
   void enqueue_landing(uint32_t k);
   bool land(uint32_t k);  // false only under disk pressure (retry rolling advice)
   bool end_landing(size_t i);
-  void join_landing(size_t i);
+  void join_landing(size_t i, const std::function<void()>& poll = {});
   void end_landings(const std::function<bool(uint32_t)>& pick);  // the records whose key pick accepts, oldest first
   void poll_landings(size_t max = SIZE_MAX);  // the completed ones among the `max` oldest (never blocks)
   void cancel_landings();  // the ones not running: back to their files, no (further) read (landing_cancelled)
@@ -887,6 +896,9 @@ class DgCore {
   std::vector<uint32_t> base_;  // unit_base, n_gated + 1
   uint32_t keys_ = 0, slots_ = 0, bank_first_ = 0;
   std::vector<Entry> e_;
+  uint32_t borrowed_ = 0;
+  uint8_t* tiers_ = nullptr;
+  void publish_tier(uint32_t k);
   std::vector<int32_t> table_;
   bool range_uploads_ = false;
   std::vector<uint32_t> mark_lo_, mark_hi_;  // per gated layer: its changed keys since the last upload (lo > hi: none)
@@ -928,7 +940,8 @@ class DgCore {
     uint32_t key;
     int32_t land;
     void* handle;
-    bool doomed;  // landing_ttl 0: its layer passed undemanded: back to its file when the read ends (aborted: at its
+    bool pruned = false;
+    bool doomed = false;  // landing_ttl 0: its layer passed undemanded: back to its file when the read ends (aborted: at its
                   // next chunk)
   };
   std::vector<int32_t> free_lands_, open_free_lands_;
@@ -990,6 +1003,8 @@ class DgCore {
   // l+1 buckets: rounded votes (0..4) x best rank (0-1, 2-3, 4+); online precision = (hit + 1) / (n + 1)
   double bkt_n_[15] = {}, bkt_hit_[15] = {};
   uint32_t explore_ = 0;  // every 64th priced-out candidate is still admitted (keeps a bucket's estimate alive)
+  void rank_predictions(uint32_t g, const uint32_t* pred, uint32_t n, uint32_t n_export, bool account);
+  static uint32_t prediction_bucket(float votes, uint32_t rank);
   struct Cand {
     float votes;
     uint32_t rank, unit;

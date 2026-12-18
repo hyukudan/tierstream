@@ -306,6 +306,8 @@ if(TS_TESTS)
     add_test(NAME ${t} COMMAND ts-test-${t})
   endforeach()
 
+  add_test(NAME dg_prune_landings_test COMMAND ts-test-dg dg_prune_landings_test)
+  add_test(NAME dg_shadow_probe_pipeline_test COMMAND ts-test-dg-service dg_shadow_probe_pipeline_test)
   set_tests_properties(devprof PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})  # reads profiles/*.json
   add_test(NAME devprof-tool COMMAND ts-devprof --root ${CMAKE_CURRENT_SOURCE_DIR}/profiles --no-runtime --no-env
                                      --no-cache --budget)
@@ -479,6 +481,8 @@ if(TS_TESTS)
     add_executable(ts-test-dg-cuda tests/test_dg_cuda.cu)
     target_include_directories(ts-test-dg-cuda PRIVATE src tests)
     target_link_libraries(ts-test-dg-cuda PRIVATE tierstream CUDA::cudart)
+    add_test(NAME dg_shadow_file_misses COMMAND ts-test-dg-cuda --only dg_shadow_file_misses)
+    add_test(NAME dg_arena_borrow_test COMMAND ts-test-dg-cuda --only dg_arena_borrow_test)
     add_test(NAME dg-prefetch-landings-cuda COMMAND ts-test-dg-cuda --only dg_cuda_prefetch_landings)
     add_test(NAME dg-load-cuda COMMAND ts-test-dg-cuda --only dg_cuda_load_serial_pipeline)
     add_executable(ts-test-device tests/test_ts_device.cu)  # ts_dg_slot == ss_dg_slot in a kernel (GPU run)
