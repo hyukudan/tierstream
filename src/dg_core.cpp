@@ -1558,15 +1558,18 @@ bool DgCore::fetch_impl(uint32_t g, uint32_t unit, bool prefetch, bool budgeted)
     if (!prefetch) {
       x.block = filter ? promote_block(repeat ? prior : 0) : warm_block();
       if (filter && x.block >= 0) ++st_.ram_promotions;
-      if (x.block >= 0) t_->h2h(land_block(x.land), x.block);
     }
     const auto lane = t_->demand_stream();
     copy_in(lane, k, slot, land_block(x.land));
     void* ev = event();
     try {
       t_->record(ev, lane);
-    } catch (...) {  // a copy may read the block with no event to free it after: the cache is poisoned (the device
-      event_pool_.push_back(ev);  // failed; nothing reuses the block)
+      // Both transfers only read the landing block. Queue the demand DMA first
+      // so the host promotion can overlap it. Retain ownership until the host
+      // copy returns, then let the recorded event guard reuse by the pool.
+      if (!prefetch && x.block >= 0) t_->h2h(land_block(x.land), x.block);
+    } catch (...) {  // A transfer can still be reading the block. Poison the cache before reuse.
+      event_pool_.push_back(ev);
       reset_failed_ = true;
       throw;
     }
