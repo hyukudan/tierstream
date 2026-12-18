@@ -185,6 +185,7 @@ struct DgConfig {
   // recency tail. Integer weights out of 1000 (sum 1000); max_ids = the most ids one export can hold (the unions).
   DgScoring scored;
   bool prefill_ring = false;
+  uint32_t prefill_promote_max = 16, prefill_hot_protect_pct = 60;
   bool hotpin = false;  // DG_HOTPIN, resolved at open
   bool scored_auto = false;
   bool boundary_score = false;  // context: bounded selection of eligible keys; false keeps the public reference
@@ -929,6 +930,13 @@ class DgCore {
   std::vector<std::vector<uint32_t>> shadow_file_;
   void shadow_predict(uint32_t g_next, const uint32_t* pred, uint32_t n);
   void shadow_demand(uint32_t g, const uint32_t* ids, uint32_t n);
+  // One prompt sweep between token boundaries. Counts outlive slot recycling.
+  struct Prompt {
+    std::vector<uint32_t> requests, cold;
+    std::vector<std::vector<uint32_t>> promoted;
+  } prompt_;
+  void promote_prompt(uint32_t g, const std::vector<uint32_t>& ids, const std::vector<uint8_t>& want,
+                      const std::vector<uint8_t>& other, ResidentResult& result);
   std::vector<uint32_t> res_victims_;  // make_resident's last victims (test hook)
   // placement rounds: the decayed counts, the exports since the last round, the round's state (idle, running, a
   // cancellation requested while running)

@@ -441,6 +441,11 @@ DgLayout dg_layout(const Desc& d, const Plan& p, const ss_options& o) {
   const uint64_t bounce_total = hb.bounce_total();
   x.load_serial = uma || env_flag("DG_LOAD_SERIAL", false);
   x.prefill_ring = x.disk_tier && env_flag("DG_PREFILL_TRANSIENT", false);
+  if (x.prefill_ring) {
+    unsigned long n;
+    if (env_count("DG_PREFILL_PROMOTE_MAX", UINT32_MAX, &n)) x.prefill_promote_max = uint32_t(n);
+    if (env_count("DG_PREFILL_HOT_PROTECT_PCT", 100, &n)) x.prefill_hot_protect_pct = uint32_t(n);
+  }
   x.hotpin = x.disk_tier && x.scored && env_flag("DG_HOTPIN", true);
   x.pf_legacy = env_flag("DG_PF_LEGACY", true);  // the previous admission until measured
   x.staging_bytes = hb.staging;

@@ -7556,6 +7556,83 @@ TEST(dg_landing_read_failure) {
   }
 }
 
+TEST(dg_prefill_protected_floor) {
+  const auto disk = land_disk();
+  ResRig r({24, 24, 24}, 24, 8, 8, true, &disk, 4, 3, 0, [](DgConfig& c) {
+    c.prefill_ring = c.hotpin = c.scored_auto = true;
+  }, {23});
+  r.token({{20, 21, 22}, {}, {}}, {1, 0, 0}, {});
+  auto order = r.core->residency();
+  order.erase(std::remove(order.begin(), order.end(), 23u), order.end());
+  const auto original = r.core->table();
+  const std::vector<uint32_t> group{4, 5, 6, 7, 8, 9, 10, 11};
+  for (uint32_t g : {1u, 2u}) {
+    r.core->make_resident(g, group, {order.back()});
+    r.core->make_resident(g, group, {order.back()});
+    CHECK_EQ(r.core->slot_of(order.back()), original[order.back()]);
+    CHECK_EQ(r.core->slot_of(23), original[23]);
+    for (size_t i = 0; i < 14; ++i) CHECK_EQ(r.core->slot_of(order[i]), original[order[i]]);
+    r.verify();
+  }
+  // 23 nonfixed residents, 14 protected and one additional hold.
+  r.token({{}, group, {}}, {0, 1, 0}, {});
+  CHECK_EQ(r.core->stats().misses, 0u);
+  for (auto u : group) CHECK_EQ(r.core->slot_of(r.core->key(2, u)), -1);
+  CHECK_EQ(r.core->stats().wb_issued_bytes, 0u);
+  CHECK_EQ(r.core->stats().expert_d2h_bytes, 0u);
+  r.verify();
+}
+
+TEST(dg_prefill_promote) {
+  const auto disk = land_disk();
+  for (uint32_t limit : {0u, 2u, 16u}) {
+    for (uint32_t protect : {60u, 100u}) {
+      ResRig r({24, 24, 24}, 24, 8, 8, true, &disk, 4, 3, 0, [&](DgConfig& c) {
+        c.prefill_ring = c.hotpin = c.scored_auto = true;
+        c.prefill_promote_max = limit;
+        c.prefill_hot_protect_pct = protect;
+      }, {23});
+      r.token({{18, 19, 20}, {}, {}}, {1, 0, 0}, {});
+      const auto original = r.core->table();
+      auto hot = r.core->residency();
+      hot.erase(std::remove(hot.begin(), hot.end(), 23u), hot.end());
+      hot.resize((23 * protect + 99) / 100);
+      hot.push_back(23);
+      auto sweep = [&](uint32_t g, const std::vector<uint32_t>& ids) {
+        r.core->make_resident(g, ids, {});
+        for (auto k : hot) CHECK_EQ(r.core->slot_of(k), original[k]);
+        r.verify();
+      };
+      // Force recycling before the second observation. Later, 6 overtakes 4.
+      for (uint32_t g : {1u, 2u}) {
+        sweep(g, {4, 5, 6});
+        const auto held = r.keys_of(g, {4, 5, 6});
+        r.token({{}, {}, {}}, {0, 0, 0}, held, held);
+        sweep(g, {8, 9, 10, 11, 12, 13, 14, 15});
+        sweep(g, {4, 5, 6});
+        sweep(g, {5, 6});
+        sweep(g, {16, 17, 18, 19, 20, 21, 22, 23});
+      }
+      const bool enabled = limit && protect < 100;
+      const auto before = r.core->stats().misses;
+      if (enabled)
+        r.token({{}, {5, 6}, {5, 6}}, {0, 1, 1}, {});
+      else
+        r.token({{18}, {}, {}}, {1, 0, 0}, {});
+      CHECK_EQ(r.core->stats().misses, before);
+      for (auto k : hot) CHECK_EQ(r.core->slot_of(k), original[k]);
+      for (uint32_t g : {1u, 2u})
+        for (uint32_t u = 4; u < 24; ++u) {
+          const bool winner = enabled && (u == 5 || u == 6 || (limit > 2 && u == 4));
+          CHECK_EQ(r.core->slot_of(r.core->key(g, u)) >= 0, winner);
+        }
+      CHECK_EQ(r.core->stats().wb_issued_bytes, 0u);
+      CHECK_EQ(r.core->stats().expert_d2h_bytes, 0u);
+      r.verify();
+    }
+  }
+}
+
 TEST(dg_prefill_ring) {
   const auto disk = land_disk();
   ResRig r({24, 24, 24}, 24, 8, 8, true, &disk, 4, 3, 0, [](DgConfig& c) {

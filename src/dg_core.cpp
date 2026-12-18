@@ -60,6 +60,7 @@ DgCore::DgCore(const DgConfig& cfg, DgTransport* t) : c_(cfg), t_(t) {
   require(t_->parts() >= 1, SS_E_INVALID, "device-gated: a unit without parts");
   for (uint32_t p = 0; p < t_->parts(); ++p) unit_bytes_ += t_->part_bytes(p);
   apply_wb_defer();
+  require(c_.prefill_hot_protect_pct <= 100, SS_E_INVALID, "invalid prefill protection percentage");
   require(!c_.prefill_ring || c_.disk_tier, SS_E_INVALID, "transient prefill requires disk tier");
   if ((c_.hotpin || c_.prefill_ring) && c_.disk_tier) {
     // Every settled host source is a reclaimable CLEAN_SHADOW. This also
@@ -1985,6 +1986,11 @@ void DgCore::end_token(const std::vector<uint32_t>& keep, uint32_t rows) {
   // borrowed and must not force a compensating eviction at this boundary.
   size_t borrowed = 0;
   if (c_.prefill_ring) {
+    // A held-only step runs prefill kernels without exporting demand IDs.
+    // Keep the original floor and per-layer quotas across those steps.
+    if (!prompt_.requests.empty() &&
+        (keep.empty() || std::any_of(run_.begin(), run_.end(), [](uint8_t run) { return run != 0; })))
+      prompt_ = {};
     for (uint32_t k = 0; k < keys_; ++k) {
       auto& x = e_[k];
       if (!x.prefill || x.home != Home::Device) continue;
@@ -2644,6 +2650,65 @@ uint32_t DgCore::seed(const std::vector<uint32_t>& keys) {
   return n;
 }
 
+// All copies have landed. Trade a borrowed slot for a cold resident before publishing
+// the table, so even a full ring retains its original capacity for the next group.
+void DgCore::promote_prompt(uint32_t g, const std::vector<uint32_t>& ids, const std::vector<uint8_t>& want,
+                            const std::vector<uint8_t>& other, ResidentResult& result) {
+  auto& p = prompt_;
+  if (p.requests.empty()) {
+    p.requests.resize(keys_);
+    p.promoted.resize(gated());
+    // Freeze the global floor once. Stable ties protect MRU residents even without scoring.
+    p.cold = residency();
+    p.cold.erase(std::remove_if(p.cold.begin(), p.cold.end(), [&](uint32_t k) {
+      return fixed(k) || e_[k].prefill || e_[k].wb_pending;
+    }), p.cold.end());
+    const size_t budget = p.cold.size() * (100 - c_.prefill_hot_protect_pct) / 100;
+    p.cold.erase(p.cold.begin(), p.cold.end() - budget);
+  }
+  // IDs are distinct within a call. A repeated request or nonzero decayed
+  // decode frequency is evidence of reuse. Never infer popularity from ID order.
+  auto colder = [&](uint32_t a, uint32_t b) {
+    if (p.requests[a] != p.requests[b]) return p.requests[a] < p.requests[b];
+    return c_.scored && frequency(a) < frequency(b);
+  };
+  auto& top = p.promoted[g];
+  std::vector<uint32_t> candidates;
+  for (uint32_t u : ids) {
+    const uint32_t k = key(g, u);
+    if (p.requests[k] < UINT32_MAX) ++p.requests[k];
+    if (e_[k].prefill && (p.requests[k] > 1 || (c_.scored && frequency(k))))
+      candidates.push_back(k);
+  }
+  std::stable_sort(candidates.begin(), candidates.end(), [&](uint32_t a, uint32_t b) { return colder(b, a); });
+  for (uint32_t k : candidates) {
+    if (top.size() >= c_.prefill_promote_max) {
+      auto low = std::min_element(top.begin(), top.end(), colder);
+      if (!colder(*low, k)) break;
+      // The former winner remains readable until its hold is released.
+      e_[*low].prefill = true;
+      *low = k;
+    } else {
+      auto it = std::find_if(p.cold.rbegin(), p.cold.rend(), [&](uint32_t v) {
+        return !want[v] && !other[v] && p.requests[v] < 2 && e_[v].home == Home::Device && !e_[v].wb_pending;
+      });
+      if (it == p.cold.rend()) break;
+      const uint32_t v = *it;
+      p.cold.erase(it.base() - 1);
+      top.push_back(k);
+      res_victims_.push_back(v);
+      ++result.evicted;
+      if (!e_[v].backed) count_clean();
+      free_slots_.push_back(e_[v].slot);
+      unlink(v);
+      --on_device_;
+      to_lower(v);
+      set_entry(v, -1);
+    }
+    e_[k].prefill = false;
+  }
+}
+
 // ss_dg_make_resident (dg_core.hpp). Every refusal comes before any action; the rest is synchronous: every copy landed
 // and the table is uploaded when it returns. A victim's slot is taken only after its write-back landed (kD2h synced), a
 // copy's source block is freed only after kDem is synced, a staging buffer is reused only after its last copy's event.
@@ -2670,8 +2735,8 @@ DgCore::ResidentResult DgCore::make_resident(uint32_t g, const std::vector<uint3
       other[k] = 1;
       ++n_other;
     }
-  // Ring calls borrow the boundary reserve. Every pre-existing device resident
-  // is protected, including low-frequency keys and outstanding prefetches.
+  // Ring transfers borrow the boundary reserve and recycle only prompt slots.
+  // Promotion selects separate clean victims after successful transfers.
   const uint32_t reserve = c_.prefill_ring ? 0 : c_.spare_target;
   const uint64_t cap = uint64_t(c_.persistent_slots) - reserve;
   require(ids.size() + n_other <= cap, SS_E_CAPACITY,
@@ -2686,10 +2751,7 @@ DgCore::ResidentResult DgCore::make_resident(uint32_t g, const std::vector<uint3
     require(x.home != Home::Bank, SS_E_BACKEND, "ss_dg_make_resident: a bank unit between tokens");
     if (x.home == Home::Evicting) ++evicting;
     if (want[k]) need += x.home != Home::Device && x.home != Home::Coming ? 1u : 0u;
-    else if (x.home == Home::Device && !other[k]) {
-      if (c_.prefill_ring && !x.prefill) other[k] = 1;
-      else ++eligible_n;
-    }
+    else if (x.home == Home::Device && !other[k] && (!c_.prefill_ring || x.prefill)) ++eligible_n;
   }
   for (const Writeback& w : wbs_) discarded += w.discard ? 1u : 0u;
   const size_t free_after = free_slots_.size() + evicting;
@@ -2743,7 +2805,8 @@ DgCore::ResidentResult DgCore::make_resident(uint32_t g, const std::vector<uint3
   }
   auto eligible = [&](uint32_t k) {
     const Entry& x = e_[k];
-    return x.home == Home::Device && !x.wb_pending && !want[k] && !other[k];
+    return x.home == Home::Device && !x.wb_pending && !want[k] && !other[k] &&
+           (!c_.prefill_ring || x.prefill);
   };
   std::vector<uint32_t> victims;
   const size_t n_vict = in.size() > free_slots_.size() ? in.size() - free_slots_.size() : 0;
@@ -2976,6 +3039,8 @@ DgCore::ResidentResult DgCore::make_resident(uint32_t g, const std::vector<uint3
     while (!reads.empty()) end_read(0);
     flush_d2h();
     flush_dem();
+    if (c_.prefill_ring && c_.prefill_promote_max)
+      promote_prompt(g, ids, want, other, r);
     upload();  // (syncs kDem) every changed entry, the victims' -1 included
   } catch (...) {
     // reads not ended give their slots back (their keys never changed home); the units moved so far stay
@@ -3526,6 +3591,7 @@ void DgCore::reset_open() {
     free_blocks_ = open_free_blocks_;
     head_ = open_head_;
     tail_ = open_tail_;
+    prompt_ = {};
     on_device_ = open_on_device_;
     hhead_ = open_hhead_;
     htail_ = open_htail_;

@@ -50,6 +50,7 @@ struct DgLayout {
   bool load_serial = false;
   // scored eviction (policy SCORED): the resolved weights, the profile's identity (empty without a profile)
   bool prefill_ring = false;
+  uint32_t prefill_promote_max = 16, prefill_hot_protect_pct = 60;
   bool hotpin = false;
   DgScoring scored;
   uint32_t w_trans = 700, w_freq = 200, w_rec = 100;
