@@ -34,6 +34,7 @@ struct MoeTierConfig {
   // device+host prefix intact. Device bounds include fixed keys.
   bool skew_aware = false;
   uint32_t min_per_layer = 0, max_per_layer = UINT32_MAX;
+  uint32_t inclusive_blocks = 0;  // exclusive RAM unless explicitly shared
 };
 
 struct Rank {
@@ -203,7 +204,7 @@ inline ts_status plan_discrete(const ts_desc* d, uint64_t free_device, uint64_t 
   o.policy = TS_POLICY_SCORED;
   o.score_hysteresis = 1;
   o.dg_bank_keep = 2;
-  o.dg_inclusive_blocks = b.host_spare_units ? b.host_spare_units - 1 : 0;
+  o.dg_inclusive_blocks = std::min(limits.inclusive_blocks, b.host_spare_units ? b.host_spare_units - 1 : 0u);
   o.backend = TS_BACKEND_CUDA;
   o.dg_disk_queue = TS_DG_DISK_QUEUE_AUTO;
   o.dg_disk_staging = 8;

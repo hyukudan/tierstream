@@ -63,8 +63,7 @@ DgCore::DgCore(const DgConfig& cfg, DgTransport* t) : c_(cfg), t_(t) {
   require(c_.prefill_hot_protect_pct <= 100, SS_E_INVALID, "invalid prefill protection percentage");
   require(!c_.prefill_ring || c_.disk_tier, SS_E_INVALID, "transient prefill requires disk tier");
   if ((c_.hotpin || c_.prefill_ring) && c_.disk_tier) {
-    // Every settled host source is a reclaimable CLEAN_SHADOW. This also
-    // covers make_resident, placement rounds and layer-major evictions.
+    // The file is authoritative. Only the inclusive quota can keep RAM shadows.
     c_.file_backed = true;
     c_.clean_evict = true;
     touched_.reserve(keys_);
@@ -82,10 +81,10 @@ DgCore::DgCore(const DgConfig& cfg, DgTransport* t) : c_(cfg), t_(t) {
       l.T.assign(nu * nu, 0);
       l.rowsum.assign(nu, 0);
       l.cnt.assign(nu, 0);
-      l.ring.assign(size_t(kDgScoreWindow) * c_.max_ids, 0);
+      l.ring.assign(size_t(kDgScoreWindow) * nu, 0);
       l.ring_len.assign(kDgScoreWindow, 0);
-      l.prev.reserve(c_.max_ids);
-      l.cur.reserve(c_.max_ids);
+      l.prev.reserve(nu);
+      l.cur.reserve(nu);
       l.list.reserve(std::min<size_t>(nu, c_.persistent_slots));
     }
     heap_.reserve(gated());
@@ -206,9 +205,15 @@ std::vector<uint32_t> DgCore::host_order() const {
   return out;
 }
 
-// A warm source remains owned by this key until eviction. No new block
-// is allocated, and the block is never available to a concurrent transfer.
-void DgCore::retain_home(Entry& x) {
+// Only the inclusive quota can retain a source. Batched uploads defer
+// recycling in a separate list until the demand stream has synchronized.
+void DgCore::finish_source(Entry& x, std::vector<int32_t>& released) {
+  if (x.block < 0) return;
+  if (backed_ >= c_.inclusive) {
+    released.push_back(x.block);
+    x.block = -1;
+    return;
+  }
   x.backed = true;
   ++backed_;
   ++st_.inclusive_kept;
@@ -238,13 +243,33 @@ void DgCore::to_lower(uint32_t k, bool cold) {
   }
 }
 
-// RAM -> drop: the least recently homed pinned key goes to its file (no copy: the file holds its bytes); its block is
-// free at once (a Host key's block is quiescent: no copy reads or writes it).
-bool DgCore::drop_host_lru(const std::vector<uint8_t>* skip, bool count) {
+// Sample the oldest eligible homes. Ties keep LRU order, and a zero
+// score is already minimal. Held sources cannot participate.
+uint32_t DgCore::coldest_host(const std::vector<uint8_t>* skip) const {
+  uint32_t victim = kNone, best = UINT32_MAX, sampled = 0;
+  for (uint32_t k = htail_; k != kNone && sampled < 16; k = e_[k].hprev) {
+    if (skip && (*skip)[k]) continue;
+    ++sampled;
+    const uint32_t score = c_.scored ? frequency(k) : 0;
+    if (victim == kNone || score < best) {
+      victim = k;
+      best = score;
+      if (!best) break;
+    }
+  }
+  return victim;
+}
+
+bool DgCore::drop_host_coldest(const std::vector<uint8_t>* skip, bool count) {
   if (!c_.disk_tier) return false;
-  uint32_t k = htail_;
-  while (k != kNone && skip && (*skip)[k]) k = e_[k].hprev;
+  const uint32_t k = coldest_host(skip);
   if (k == kNone) return false;
+  drop_host(k, count);
+  return true;
+}
+
+void DgCore::drop_host(uint32_t k, bool count) {
+  if (c_.scored) e_[k].dropped_epoch = epoch_;
   Entry& x = e_[k];
   hunlink(k);
   free_blocks_.push_back(x.block);
@@ -252,11 +277,10 @@ bool DgCore::drop_host_lru(const std::vector<uint8_t>* skip, bool count) {
   x.home = Home::File;
   ++on_file_;
   if (count) ++st_.disk_drops;
-  return true;
 }
 
 // dg_bank_keep: the block a demand file miss served through a bank slot is read into, its RAM home once the bank
-// releases it (to_lower: the recency head). A free block, else the least recently homed pinned unit's (dropped to its
+// releases it (to_lower: the recency head). A free block, else a cold pinned unit's (dropped to its
 // file, disk_drops); -1 (staged as before) when off, with dg_no_admit (homes never change there) or with neither.
 int32_t DgCore::keep_block() {
   if (!c_.bank_keep || !c_.disk_tier || c_.no_admit) return -1;
@@ -274,8 +298,9 @@ int32_t DgCore::keep_block() {
     }
   }
   if (free_blocks_.empty()) {
-    const uint32_t d = htail_;
-    if (!drop_host_lru()) return -1;
+    const uint32_t d = coldest_host();
+    if (d == kNone) return -1;
+    drop_host(d, true);
     e_[d].keep_drop = st_.tokens + 1;
     ++st_.bank_keep_drops;
   }
@@ -565,7 +590,6 @@ bool DgCore::advise_land(uint32_t g, uint32_t unit) {
 bool DgCore::rolling_land(uint32_t g, uint32_t unit) {
   const uint32_t k = key(g, unit);
   auto& x = e_[k];
-  if (hotpin()) touch(k);
   if (x.home == Home::File && !land(k)) return false;
   if (x.home == Home::Landing || x.home == Home::Landed) x.rolling = true;
   return true;
@@ -737,10 +761,16 @@ std::vector<uint32_t> DgCore::residency() const {
 
 // Lazy exponential decay, with a 128-pass half-life. The scale preserves
 // fractional traffic weights while keeping admission comparisons integral.
+uint32_t DgCore::decayed(const Entry& x, uint32_t heat, uint32_t half_life) const {
+  if (!heat || epoch_ == x.score_epoch) return heat;
+  const double steps = double(epoch_ - x.score_epoch) * 128 / frequency_interval_;
+  return uint32_t(heat * std::exp2(-steps / half_life));
+}
+
 uint32_t DgCore::frequency(uint32_t k) const {
   const auto& x = e_[k];
   if (hotpin())
-    return uint32_t(x.heat * std::exp2(-double(epoch_ - x.score_epoch) / frequency_interval_));
+    return uint32_t((9ull * decayed(x, x.heat, 512) + 7ull * decayed(x, x.fast_heat, 24)) / 16);
   return dg_frequency(x.hits, epoch_ - x.demand_epoch, frequency_interval_);
 }
 
@@ -763,19 +793,9 @@ int32_t DgCore::promote_block(uint32_t prior) {
   if (free_blocks_.empty()) {
     // Only a unique RAM home needs protection from a one-shot scan.
     if (!score || !c_.home_blocks) return -1;
-    uint32_t victim = kNone;
-    for (uint32_t v = htail_; v != kNone; v = e_[v].hprev) {
-      if (victim == kNone || frequency(v) < frequency(victim)) victim = v;
-      if (!frequency(victim)) break;
-    }
+    const uint32_t victim = coldest_host();
     if (victim == kNone || 4ull * score <= 5ull * frequency(victim)) return -1;
-    auto& x = e_[victim];
-    hunlink(victim);
-    free_blocks_.push_back(x.block);
-    x.block = -1;
-    x.home = Home::File;
-    ++on_file_;
-    ++st_.disk_drops;
+    drop_host(victim, true);
   }
   const int32_t b = free_blocks_.back();
   free_blocks_.pop_back();
@@ -784,7 +804,7 @@ int32_t DgCore::promote_block(uint32_t prior) {
 
 int32_t DgCore::warm_block() {
   if (!c_.file_backed || c_.no_admit) return -1;
-  if (free_blocks_.empty() && !drop_host_lru()) return -1;
+  if (free_blocks_.empty() && !drop_host_coldest()) return -1;
   const int32_t b = free_blocks_.back();
   free_blocks_.pop_back();
   return b;
@@ -880,7 +900,7 @@ bool DgCore::evict_other_layer(uint32_t g, uint32_t candidate) {
   // dg_clean_evict (the boundary's accept): with still no free block the victim goes to its file, no pinned unit
   // displaced for a block; else three-tier: RAM -> drop frees a block (no copy)
   const bool clean = !x.backed && clean_now();
-  if (!x.backed && !clean && free_blocks_.empty()) drop_host_lru();
+  if (!x.backed && !clean && free_blocks_.empty()) drop_host_coldest();
   if (!x.backed && free_blocks_.empty() && !c_.disk_tier) return false;
   const int32_t slot = x.slot;
   if (x.backed) {
@@ -1302,6 +1322,7 @@ void DgCore::begin_token(uint32_t seq, const std::vector<uint8_t>* run) {
     ++epoch_;
     current_layer_ = lm_g_ == kNone ? 0 : lm_g_;
     touched_.clear();
+    layer_exported_ = false;
     device_floor_ = kNone;
     frequency_interval_ = 128u * (lm_g_ == kNone ? 1u : gated());
   }
@@ -1638,8 +1659,20 @@ void DgCore::use(uint32_t g, uint32_t unit, bool was_miss) {
       ++st_.miss_layers;
     }
   }
-  if (hotpin()) touch(k);
-  else if (c_.scored && x.demand_epoch != epoch_) x.hits = uint16_t(std::min(65535u, frequency(k) + 1));
+  if (c_.scored && x.demand_epoch != epoch_) {
+    // A real re-miss within 32 steps earns one extra demand of protection.
+    const bool ghost = was_miss && x.dropped_epoch && epoch_ - x.dropped_epoch <= frequency_interval_ / 4;
+    x.dropped_epoch = 0;
+    if (hotpin()) {
+      touch(k);
+      x.hits = x.demand_epoch && epoch_ - x.demand_epoch <= frequency_interval_ / 4 ? 2 : 1;
+      if (ghost) {
+        x.heat = decayed(x, x.heat, 512) + demand_weight;
+        x.fast_heat = decayed(x, x.fast_heat, 24) + demand_weight;
+        x.score_epoch = epoch_;
+      }
+    } else x.hits = uint16_t(std::min(65535u, frequency(k) + (ghost ? 2u : 1u)));
+  }
   x.demand_epoch = c_.scored ? epoch_ : st_.tokens + 1;  // a demand use (never a prefetch, a resurrection, a seed)
   if (x.via_prefetch && !x.used) {
     x.used = true;
@@ -1809,7 +1842,18 @@ void DgCore::serve_use(uint32_t g, const uint32_t* ids, uint32_t n, uint64_t mas
   uniq_.assign(ids, ids + n);
   std::sort(uniq_.begin(), uniq_.end());
   uniq_.erase(std::unique(uniq_.begin(), uniq_.end()), uniq_.end());
-  if (c_.scored && lm_g_ == kNone) score_history(g);  // the union saved before serve_prediction reuses uniq_
+  if (c_.scored) {
+    auto& cur = sc_[g].cur;
+    if (lm_g_ == kNone) {
+      cur.assign(uniq_.begin(), uniq_.end());
+      score_history(g);
+    } else {
+      if (!layer_exported_) cur.clear();
+      layer_exported_ = true;
+      for (uint32_t id : uniq_)
+        if (e_[key(g, id)].demand_epoch != epoch_) cur.push_back(id);
+    }
+  }
   for (uint32_t id : uniq_) {  // placement rounds: the unit's exports since the last round (saturating)
     uint32_t& h = rhits_[key(g, id)];
     if (h != UINT32_MAX) ++h;
@@ -1836,9 +1880,6 @@ void DgCore::serve_prediction(uint32_t g_next, const uint32_t* pred, uint32_t n,
 void DgCore::serve_prediction_impl(uint32_t g_next, const uint32_t* pred, uint32_t n, uint32_t n_export, bool ahead) {
   if (g_next >= gated()) return;
   const uint32_t nu = units(g_next);
-  if (hotpin())
-    for (uint32_t i = 0; i < n; ++i)
-      if (pred[i] < nu) touch(key(g_next, pred[i]));
   if (wp_.enable && !win_w_.empty()) {
     // winpf: the window's row predictions ranked by weighted row votes, then by the best rank inside a row (the
     // predictor's order), then by unit (deterministic); the head is admitted under the l+1 cap, the vote floor, the
@@ -1964,13 +2005,23 @@ void DgCore::end_token(const std::vector<uint32_t>& keep, uint32_t rows) {
       ++st_.landing_expired;
     }
   }
-  // Commit one contribution per expert. A verified use supersedes advice.
+  // A layer token may export several overlapping parts, each up to max_ids.
+  if (c_.scored && layer_exported_) {
+    auto& cur = sc_[lm_g_].cur;
+    std::sort(cur.begin(), cur.end());
+    score_history(lm_g_);
+  }
+  // Only verified demand contributes, once per token per key.
   if (hotpin()) {
     const uint32_t weight = rows > 1 && win_w_.empty() ? 3500 : demand_weight;
     for (uint32_t k : touched_) {
       auto& x = e_[k];
-      x.heat = uint32_t(std::min<uint64_t>(UINT32_MAX - demand_weight,
-          uint64_t(frequency(k)) + (x.demand_epoch == epoch_ ? weight : 1000)));
+      auto update = [&](uint32_t heat, uint32_t half_life) {
+        return uint32_t(std::min<uint64_t>(UINT32_MAX - demand_weight,
+            uint64_t(decayed(x, heat, half_life)) + weight));
+      };
+      x.heat = update(x.heat, 512);
+      x.fast_heat = update(x.fast_heat, 24);
       x.score_epoch = epoch_;
     }
   }
@@ -2097,14 +2148,7 @@ void DgCore::end_token(const std::vector<uint32_t>& keep, uint32_t rows) {
       event_pool_.push_back(x.pf_done);
       x.pf_done = nullptr;
     }
-    if (x.block >= 0) {  // (a unit read from its file holds none)
-      if (c_.file_backed || backed_ < c_.inclusive) {  // inclusive share: the source block stays, a clean copy of the slot's bytes
-        retain_home(x);
-      } else {
-        free_blocks_.push_back(x.block);
-        x.block = -1;
-      }
-    }
+    finish_source(x, free_blocks_);
   }
   coming_.clear();
   std::fill(served_.begin(), served_.end(), uint8_t(0));  // (a window's priors after the boundary target the next token)
@@ -2135,11 +2179,11 @@ void DgCore::end_token(const std::vector<uint32_t>& keep, uint32_t rows) {
   // above, not reverted: a kept unit on the device stays there.)
   // dg_no_admit: nothing was admitted, no boundary evicts (placement changes only through rounds / make_resident)
   const bool select = !c_.no_admit;
-  const bool layer_token = lm_g_ != kNone;  // multipart uses demand frequency without transition history
-  const bool want_score = filter || (select && c_.scored && (!c_.scored_auto || rows > 1) && !layer_token);
+  const bool layer_token = lm_g_ != kNone;
+  const bool want_score = filter || (select && c_.scored && (!c_.scored_auto || rows > 1));
   // A layer this token did not export (begin_token's run) was never served or ranked: it is ranked here from its
   // unchanged history (the bounded selector only needs it closed), so every list is this token's as after a full one.
-  // Multipart hotpin uses the bounded selector directly, without ranked lists.
+  // Multipart scoring uses the bounded selector directly, without ranked lists.
   for (uint32_t g = 0; c_.scored && !layer_token && g < gated(); ++g)
     if (!run_[g]) {
       if (c_.boundary_score) sc_[g].list_epoch = epoch_;
@@ -2156,13 +2200,25 @@ void DgCore::end_token(const std::vector<uint32_t>& keep, uint32_t rows) {
   };
   auto accept = [&](uint32_t k) {
     Entry& x = e_[k];
-    // CLEAN_SHADOW restores the host home. CLEAN_DROP needs only the file.
-    const bool clean = !x.backed && clean_now();
-    if (x.backed || clean || (free_blocks_.empty() && !drop_host_lru() && c_.disk_tier)) {
+    // Only the deferred copy path admits a warm device victim to exclusive
+    // RAM. Require two recent verified demands, never a speculative boost.
+    bool clean = !x.backed && clean_now();
+    if (clean && filter && c_.wb_defer && !c_.inclusive && c_.home_blocks &&
+        !x.prefill && !x.transient && x.hits >= 2 && epoch_ - x.demand_epoch <= frequency_interval_ / 4) {
+      if (free_blocks_.empty()) {
+        const uint32_t v = coldest_host();
+        if (v != kNone && frequency(k) > frequency(v)) drop_host(v, true);
+      }
+      clean = free_blocks_.empty();
+    }
+    if (x.backed || clean || (free_blocks_.empty() && !drop_host_coldest() && c_.disk_tier)) {
       // a clean copy (its block is its home again) or, three-tier with no block to free, its file: no copy
       if (x.backed) ++st_.inclusive_drops;
       else ++st_.disk_discards;
-      if (clean) count_clean();
+      if (clean) {
+        count_clean();
+        if (filter) x.dropped_epoch = epoch_;
+      }
       unlink(k);
       --on_device_;
       free_slots_.push_back(x.slot);
@@ -2191,9 +2247,9 @@ void DgCore::end_token(const std::vector<uint32_t>& keep, uint32_t rows) {
     return true;
   };
   bool by_score = want_score;
-  for (uint32_t g = 0; !filter && by_score && g < gated(); ++g) by_score = sc_[g].list_epoch == epoch_;
+  for (uint32_t g = 0; !layer_token && !filter && by_score && g < gated(); ++g) by_score = sc_[g].list_epoch == epoch_;
   if (want_score && !by_score) ++st_.score_fallbacks;  // invalid score metadata: this boundary uses the recency order
-  if (by_score && (filter || c_.boundary_score)) {
+  if (by_score && (layer_token || filter || c_.boundary_score)) {
     // Same victims as the public sorted lists + merge: only eligibility can change after ranking, never a key's
     // score / epochs / stamp. At the boundary score only eligible keys and retain the needed smallest candidates.
     const auto start = std::chrono::steady_clock::now();
@@ -2318,8 +2374,6 @@ void DgCore::end_token(const std::vector<uint32_t>& keep, uint32_t rows) {
 void DgCore::score_history(uint32_t g) {
   LayerScore& l = sc_[g];
   const uint32_t n = units(g);
-  require(uniq_.size() <= c_.max_ids, SS_E_BACKEND, "device-gated: a score union above max ids");
-  l.cur.assign(uniq_.begin(), uniq_.end());
   l.served = epoch_;
   for (uint32_t r : l.prev) {
     uint32_t* row = l.T.data() + size_t(r) * n;
@@ -2333,14 +2387,14 @@ void DgCore::score_history(uint32_t g) {
     }
   }
   if (l.ring_n == kDgScoreWindow) {  // the oldest union leaves the window
-    const uint32_t* old = l.ring.data() + size_t(l.ring_head) * c_.max_ids;
+    const uint32_t* old = l.ring.data() + size_t(l.ring_head) * n;
     for (uint32_t i = 0; i < l.ring_len[l.ring_head]; ++i) --l.cnt[old[i]];
     l.ring_head = (l.ring_head + 1) % kDgScoreWindow;
     --l.ring_n;
   }
   const uint32_t at = (l.ring_head + l.ring_n) % kDgScoreWindow;
-  std::copy(l.cur.begin(), l.cur.end(), l.ring.begin() + ptrdiff_t(size_t(at) * c_.max_ids));
-  l.ring_len[at] = uint8_t(l.cur.size());
+  std::copy(l.cur.begin(), l.cur.end(), l.ring.begin() + ptrdiff_t(size_t(at) * n));
+  l.ring_len[at] = uint32_t(l.cur.size());
   ++l.ring_n;
   for (uint32_t e : l.cur) ++l.cnt[e];
   l.prev.assign(l.cur.begin(), l.cur.end());
@@ -2424,10 +2478,8 @@ void DgCore::select_scored(size_t need, const std::function<bool(uint32_t)>& eli
     for (uint32_t u = 0; u < units(g); ++u) {
       if (!eligible(base_[g] + u)) continue;
       if (count) ++st_.score_candidates;
-      const uint32_t k = base_[g] + u;
-      const ScoreCand cd = hotpin()
-          ? ScoreCand{frequency(k), e_[k].demand_epoch, e_[k].lru_stamp, k}
-          : score_candidate(g, u, D, !admission && select_heap_.size() == need ? &select_heap_.front() : nullptr);
+      const ScoreCand cd = score_candidate(g, u, D,
+          !admission && select_heap_.size() == need ? &select_heap_.front() : nullptr);
       if (select_heap_.size() < need) {
         select_heap_.push_back(cd);
         std::push_heap(select_heap_.begin(), select_heap_.end(), less);
@@ -2447,11 +2499,27 @@ DgCore::ScoreCand DgCore::score_candidate(uint32_t g, uint32_t u, uint64_t D, co
   const uint64_t F = (uint64_t(l.cnt[u]) << 16) / kDgScoreWindow;
   const uint64_t R = (uint64_t(1) << 16) / (1 + (epoch_ - x.demand_epoch));
   ScoreCand cd{uint64_t(c_.w_freq) * F + uint64_t(c_.w_rec) * R, x.demand_epoch, x.lru_stamp, base_[g] + u};
+  // Hotpin uses demand equivalents in Q16, with a 45:35 slow/fast mix
+  // inside frequency() and 20% for conditional transition probability.
+  if (hotpin()) {
+    cd.s = 80ull * frequency(cd.key) * 65536 / demand_weight;
+    if (l.cur.empty() || (cutoff && !cand_less(cd, *cutoff))) return cd;
+    uint64_t sum = 0;
+    for (uint32_t r : l.cur)
+      sum += (uint64_t(l.T[size_t(r) * units(g) + u]) << 16) / std::max<uint64_t>(1, l.rowsum[r]);
+    cd.s += 20 * sum / l.cur.size();
+    return cd;
+  }
   // All terms are nonnegative: if even F + Rec cannot enter the heap, skip the transition row reads entirely.
   if (cutoff && !cand_less(cd, *cutoff)) return cd;
   uint64_t N = 0;
   for (uint32_t r : l.cur) N += l.T[size_t(r) * units(g) + u];
-  const uint64_t P = ((uint64_t(l.cur.size()) * N) << 16) / std::max<uint64_t>(1, D);
+  // A multipart union can exceed 64 units. Divide before scaling if
+  // the numerator would overflow (rowsums bound N by D).
+  const uint64_t numerator = uint64_t(l.cur.size()) * N;
+  const uint64_t P = numerator <= (UINT64_MAX >> 16)
+      ? (numerator << 16) / std::max<uint64_t>(1, D)
+      : uint64_t(double(numerator) * 65536 / double(D));
   cd.s += uint64_t(c_.w_trans) * P;
   return cd;
 }
@@ -2466,7 +2534,8 @@ void DgCore::set_policy(uint32_t policy) {
   c_.scored_auto = policy == 2;
   reset_score();
   for (Entry& x : e_) {
-    x.heat = 0;
+    x.heat = x.fast_heat = 0;
+    x.dropped_epoch = 0;
     x.score_epoch = x.touch_epoch = 0;
     x.hits = 0;
     x.demand_epoch = x.lru_stamp = 0;
@@ -2500,7 +2569,7 @@ std::vector<uint32_t> DgCore::score_window(uint32_t g) const {
   std::vector<uint32_t> v;
   for (uint32_t i = 0; i < l.ring_n; ++i) {
     const uint32_t a = (l.ring_head + i) % kDgScoreWindow;
-    const auto first = l.ring.begin() + ptrdiff_t(size_t(a) * c_.max_ids);
+    const auto first = l.ring.begin() + ptrdiff_t(size_t(a) * units(g));
     v.insert(v.end(), first, first + l.ring_len[a]);
     v.push_back(kNone);
   }
@@ -2634,11 +2703,7 @@ uint32_t DgCore::seed(const std::vector<uint32_t>& keys) {
     free_slots_.pop_back();
     t_->h2d(DgTransport::kDem, slot, x.block);
     hunlink(k);
-    if (c_.file_backed) retain_home(x);
-    else {
-      free_blocks_.push_back(x.block);
-      x.block = -1;
-    }
+    finish_source(x, free_blocks_);
     x.slot = slot;
     x.home = Home::Device;
     set_entry(k, slot);
@@ -2664,7 +2729,7 @@ void DgCore::promote_prompt(uint32_t g, const std::vector<uint32_t>& ids, const 
       return fixed(k) || e_[k].prefill || e_[k].wb_pending;
     }), p.cold.end());
     const size_t budget = p.cold.size() * (100 - c_.prefill_hot_protect_pct) / 100;
-    p.cold.erase(p.cold.begin(), p.cold.end() - budget);
+    p.cold.erase(p.cold.begin(), p.cold.end() - ptrdiff_t(budget));
   }
   // IDs are distinct within a call. A repeated request or nonzero decayed
   // decode frequency is evidence of reuse. Never infer popularity from ID order.
@@ -2794,11 +2859,7 @@ DgCore::ResidentResult DgCore::make_resident(uint32_t g, const std::vector<uint3
         event_pool_.push_back(x.pf_done);
         x.pf_done = nullptr;
       }
-      if (x.block >= 0 && c_.file_backed) retain_home(x);
-      else if (x.block >= 0) {
-        free_blocks_.push_back(x.block);
-        x.block = -1;
-      }
+      finish_source(x, free_blocks_);
     } else if (x.home != Home::Device) {
       in.push_back(k);
     }
@@ -2936,7 +2997,7 @@ DgCore::ResidentResult DgCore::make_resident(uint32_t g, const std::vector<uint3
         // a clean copy (its block is its home again) or, three-tier with no block to free (dg_clean_evict: none free),
         // its file: no copy
         const bool clean = !x.backed && (c_.prefill_ring || clean_now());
-        const bool no_copy = x.backed || clean || (free_blocks_.empty() && !drop_host_lru(&hold, false));
+        const bool no_copy = x.backed || clean || (free_blocks_.empty() && !drop_host_coldest(&hold, false));
         if (clean) count_clean();
         int32_t b = -1;
         if (!no_copy) {
@@ -2981,10 +3042,8 @@ DgCore::ResidentResult DgCore::make_resident(uint32_t g, const std::vector<uint3
         ++next;
         hunlink(k);
         commit(k, slot);
-        if (c_.file_backed) {
-          x.block = b;
-          retain_home(x);
-        } else released.push_back(b);
+        x.block = b;
+        finish_source(x, released);
         continue;
       }
       if (x.home == Home::Landed) {  // its landing block is the source, as a pinned block (drained: landed)
@@ -3214,11 +3273,7 @@ DgRoundOut DgCore::round(const DgRoundIn& in, const std::vector<uint32_t>& kept_
       return false;
     }
     hunlink(k);
-    if (c_.file_backed) retain_home(x);
-    else {
-      free_blocks_.push_back(b);  // kDem synced
-      x.block = -1;
-    }
+    finish_source(x, free_blocks_);
     x.slot = slot;
     x.home = Home::Device;
     push_front(k);  // the most recent
@@ -3440,7 +3495,7 @@ bool DgCore::same_open_state(const DgCore& b) const {
   auto entry = [](const Entry& x) {
     return std::tie(x.home, x.slot, x.block, x.prev, x.next, x.in_list, x.wb_pending, x.via_prefetch, x.used,
                     x.pf_kind, x.pf_late, x.pf_bucket, x.demand_epoch, x.lru_stamp, x.backed, x.in_hlist, x.hprev,
-                    x.hits, x.heat, x.score_epoch, x.touch_epoch, x.prefill, x.transient, x.rolling, x.hnext, x.land, x.land_age, x.hfront, x.keep_mid);
+                    x.hits, x.heat, x.fast_heat, x.dropped_epoch, x.score_epoch, x.touch_epoch, x.prefill, x.transient, x.rolling, x.hnext, x.land, x.land_age, x.hfront, x.keep_mid);
   };
   if (cfg(c_) != cfg(b.c_) || wp(wp_) != wp(b.wp_) || e_.size() != b.e_.size()) return false;
   if (std::tie(hhead_, htail_, hmid_, hfront_n_, on_host_, on_file_, backed_) !=
@@ -3867,7 +3922,7 @@ void DgCore::check() const {
   for (size_t i = 0; i < ev_used.size(); ++i)
     if (!ev_used[i]) broken("an event is lost");
   if (dev != on_device_ || listed != on_device_) broken("device count / recency list");
-  if (hosts != on_host_ || files != on_file_ || backed != backed_ || (!c_.file_backed && backed_ > c_.inclusive))
+  if (hosts != on_host_ || files != on_file_ || backed != backed_ || backed_ > c_.inclusive)
     broken("pinned / file / clean-copy counts");
   if (c_.disk_tier) {  // the pinned recency list: every Host key once, links consistent
     uint32_t n = 0, prev = kNone, front = 0, last_front = kNone;

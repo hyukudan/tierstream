@@ -68,15 +68,15 @@ struct Fixture {
 
     expected.assign(size_t(n_layers), {});
     expected[1].resize(kE1);
-    for (int e = 0; e < kE1; ++e) {
-      auto& v = expected[1][size_t(e)];
+    for (size_t e = 0; e < kE1; ++e) {
+      auto& v = expected[1][e];
       auto a = slice(0, g0 + e * kGate, kGate), b = slice(0, u0 + e * kUp, kUp), c = slice(0, d0 + e * kDown, kDown);
       v.insert(v.end(), a.begin(), a.end());
       v.insert(v.end(), b.begin(), b.end());
       v.insert(v.end(), c.begin(), c.end());
     }
     expected[2].resize(kE2);
-    for (int e = 0; e < kE2; ++e) expected[2][size_t(e)] = slice(0, rec0 + e * kRec, kRec);
+    for (size_t e = 0; e < kE2; ++e) expected[2][e] = slice(0, rec0 + e * kRec, kRec);
     expected[3].resize(1);
     expected[3][0] = slice(1, 4096, kBlob);
     expected[4] = expected[1];

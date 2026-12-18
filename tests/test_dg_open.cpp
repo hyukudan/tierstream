@@ -671,7 +671,7 @@ TEST(ds41_layer_quotas) {
   CHECK_EQ(std::count(tiers.begin(), tiers.end(), TS_TIER_RESIDENT), 4280);
   CHECK_EQ(std::count(tiers.begin(), tiers.end(), TS_TIER_PINNED), 5800);
   for (auto tier : {TS_TIER_RESIDENT, TS_TIER_PINNED}) {
-    auto count = [&](int l) {
+    auto count = [&](uint32_t l) {
       auto start = tiers.begin() + l * ds41::experts;
       return std::count(start, start + ds41::experts, tier);
     };
@@ -696,7 +696,7 @@ TEST(dg_ds41_rtx6000_profile) {
       if (l) js += ",";
       js += R"({"index":)" + std::to_string(l) +
             R"(,"kind":"moe","n_units":384,"top_k":6,"parts":[{"name":"expert","format":")" + format + R"(","offset":)" +
-            std::to_string(l * 384 * bytes) + R"(,"stride":)" + std::to_string(bytes) +
+            std::to_string(uint64_t(l) * 384 * bytes) + R"(,"stride":)" + std::to_string(bytes) +
             R"(,"bytes":)" + std::to_string(bytes) + "}]}";
     }
     js += "]}";
@@ -736,10 +736,12 @@ TEST(dg_ds41_rtx6000_profile) {
     limits.max_pinned_bytes = 42 * GiB;
     limits.vram_margin_bytes = 4 * GiB;
     limits.ram_margin_bytes = 9 * GiB;
+    limits.inclusive_blocks = total == 269 ? 3u : 0u;
     CHECK_OK(ds41::plan(k.d, 90 * GiB, 128 * GiB, hot, k.b, k.o, &k.p, 1, profile, limits));
     CHECK_EQ(k.b.device_bytes, 61 * GiB);
     CHECK_EQ(k.b.host_pinned_bytes, 41 * GiB);
-    CHECK(k.b.margin_gib == 4 && k.o.score_hysteresis && k.o.dg_inclusive_blocks);
+    CHECK(k.b.margin_gib == 4 && k.o.score_hysteresis);
+    CHECK_EQ(k.o.dg_inclusive_blocks, limits.inclusive_blocks);
     ts_devprof_free(profile);
     ss_plan_free(k.p);
     k.p = nullptr;

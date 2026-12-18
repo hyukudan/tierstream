@@ -212,7 +212,7 @@ struct DgConfig {
   // is free goes to its file (no copy: the file holds its bytes) instead of a pinned unit being dropped to its file to
   // free one; with a free block it is written back as before. Placement only (boundary, make_resident, rounds).
   bool clean_evict = false;
-  bool file_backed = false;  // retain warm homes and discard cold victims even with free blocks
+  bool file_backed = false;  // discard cold victims even with free blocks
   // dg_pf_revert_unused: at every boundary a prefetched unit its token did not use (not kept) goes back to its source
   // (its block, or its file) with no copy, as winpf's revert_unused does in a hinted window. Placement only.
   bool pf_revert = false;
@@ -458,7 +458,7 @@ class DgCore {
   // Engine thread, between tokens, before the token's begin: the next token serves only gated layer g, in parts
   // (each part an export of <= max_ids ids with its own ready word). Inside it a demand that finds neither a free
   // nor a bank slot evicts a device unit of ANOTHER gated layer (the token never reads one) with a synchronous
-  // write-back. The token's boundary uses the recency order (no scored history or ranking for a layer token). The
+  // write-back. Multipart demands contribute one union to scored history at the boundary. The
   // boundary clears the mode. `kept` = the keys every layer keeps (the context's ss_dg_keep / ss_dg_make_resident
   // sets, the boundary's keep list): a mid-token eviction never takes one, as the boundary's victim selection never
   // does; with no other evictable unit the demand fails as a full token's does (no free slot, no bank slot, no
@@ -704,7 +704,8 @@ class DgCore {
     uint8_t pf_bucket = 0;      // winpf: the l+1 (votes, rank) bucket
     std::exception_ptr landing_error;
     uint64_t score_epoch = 0, touch_epoch = 0;
-    uint32_t heat = 0, landing_index = 0;
+    uint64_t dropped_epoch = 0;
+    uint32_t heat = 0, fast_heat = 0, landing_index = 0;
     uint16_t hits = 0;  // distinct demand epochs, retained even at Home::File
     bool prefill = false;  // borrowed persistent slot, reclaim before decode victims
     bool transient = false;
@@ -749,6 +750,7 @@ class DgCore {
   int32_t take_bank_slot(uint32_t g);
   bool hotpin() const { return c_.hotpin && c_.disk_tier && c_.scored && !c_.no_admit; }
   uint32_t frequency(uint32_t k) const;
+  uint32_t decayed(const Entry& x, uint32_t heat, uint32_t half_life) const;
   int32_t promote_block(uint32_t prior);
   static constexpr uint32_t demand_weight = 10000;
   void touch(uint32_t k);
@@ -800,10 +802,12 @@ class DgCore {
   void hpush_mid(uint32_t k);  // dg_bank_keep 2: after the first half of the pinned recency list (O(1): hmid_)
   void hbalance();              // the first half's boundary after a push or an unlink (moves by one key at most)
   void hunlink(uint32_t k);
-  void retain_home(Entry& x);
+  void finish_source(Entry& x, std::vector<int32_t>& released);
   void to_lower(uint32_t k, bool cold = false);  // cold: a pinned home goes to the recency tail (dropped first)
   // skip (make_resident): keys never dropped; count = false: not counted in disk_drops
-  bool drop_host_lru(const std::vector<uint8_t>* skip = nullptr, bool count = true);
+  uint32_t coldest_host(const std::vector<uint8_t>* skip = nullptr) const;
+  void drop_host(uint32_t k, bool count);
+  bool drop_host_coldest(const std::vector<uint8_t>* skip = nullptr, bool count = true);
   // dg_clean_evict: a device victim without a free block goes to its file (three-tier), no pinned unit displaced
   bool clean_now() const {
     return c_.disk_tier && (c_.hotpin || (c_.clean_evict && (c_.file_backed || free_blocks_.empty())));
@@ -953,6 +957,7 @@ class DgCore {
   std::vector<DgLayerCounts> lc_;
   int mut_ = kNoMutation;
   std::vector<uint32_t> uniq_;
+  bool layer_exported_ = false;
   // winpf
   DgWinpf wp_;
   DgPrior prior_;
@@ -975,10 +980,10 @@ class DgCore {
     std::vector<uint32_t> T, open_T;  // open_T: the profile's cells (empty = zeros)
     std::vector<uint64_t> rowsum;
     std::vector<uint16_t> cnt;
-    std::vector<uint32_t> ring;       // kDgScoreWindow x max_ids
-    std::vector<uint8_t> ring_len;    // kDgScoreWindow
+    std::vector<uint32_t> ring;       // kDgScoreWindow x units
+    std::vector<uint32_t> ring_len;    // kDgScoreWindow
     uint32_t ring_head = 0, ring_n = 0;
-    std::vector<uint32_t> prev, cur;  // unique sorted unions (capacity max_ids)
+    std::vector<uint32_t> prev, cur;  // unique sorted unions
     uint64_t served = 0;              // the epoch whose union cur holds
     std::vector<ScoreCand> list;      // capacity min(units, persistent slots)
     uint64_t list_epoch = 0;          // the epoch it was ranked in (0 = none)
