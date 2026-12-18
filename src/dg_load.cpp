@@ -3,6 +3,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
+#include <cstdlib>
 #include <deque>
 #include <exception>
 #include <memory>
@@ -700,9 +701,86 @@ uint32_t DgDepthCtl::on_busy(uint64_t reads, uint64_t bytes, uint64_t ns) {
 
 std::vector<DgDepthCtl::Decision> DgDepthCtl::ring() const { return ring_; }
 
+// A descriptor source is not a replica. Its bound MFile knows which
+// locations hold each range and handles verification and primary fallback.
+// preadv serializes large requests; use independent workers for these two
+// siblings so a saturated demand pool never waits on its own queue.
+bool DgReadPool::read_striped(const Range* parts, size_t count, int locations) {
+  constexpr uint64_t page = 4096;
+  if (!stripe_demand_ || locations < 3 || current_read.traffic != ReadClass::Demand) return false;
+  uint64_t bytes = 0;
+  for (size_t j = 0; j < count; ++j) {
+    const auto& p = parts[j];
+    if (p.off % page || p.bytes % page || uintptr_t(p.dst) % page || p.off > p.file->size() ||
+        p.bytes > p.file->size() - p.off || p.bytes > UINT64_MAX - bytes) return false;
+    bytes += p.bytes;
+  }
+  if (bytes < (8ull << 20)) return false;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (running_ - landing_running_ > 2) return false;
+  }
+  // Divide the logical unit, including layouts with separate matrix offsets
+  // or separate HIP destinations. Never split a verified chunk at a new seam.
+  uint64_t edge[] = {0, 0, 0, bytes};
+  for (size_t i = 1; i < 3; ++i) {
+    edge[i] = (bytes / page * i / 3) * page;
+    uint64_t base = 0;
+    for (size_t j = 0; j < count; ++j) {
+      const auto& p = parts[j];
+      if (edge[i] < base + p.bytes) {
+        if (p.file->verify_grid() && edge[i] > base) {
+          const auto session = p.file->session();
+          const auto grid = session ? session->stripe_grid() : StripeGrid{p.file->verify_grid(), 0};
+          const auto pos = grid.offset(grid.index(p.off + (edge[i] - base)));
+          edge[i] = base + (std::max(pos, p.off) - p.off);
+        }
+        break;
+      }
+      base += p.bytes;
+    }
+    if (edge[i] <= edge[i - 1] || edge[i] % page) return false;
+  }
+  std::call_once(stripe_init_, [&] { stripe_workers_ = std::make_unique<DgReadPool>(4); });
+  auto read = [&](size_t i) {
+    uint64_t base = 0;
+    for (size_t j = 0; j < count && base < edge[i + 1]; ++j) {
+      const auto& p = parts[j];
+      const auto start = std::max(base, edge[i]);
+      const auto end = std::min(base + p.bytes, edge[i + 1]);
+      if (start < end) {
+        const auto at = start - base;
+        require(p.file->pread(p.dst + at, end - start, p.off + at) == end - start, SS_E_IO, "short demand stripe");
+      }
+      base += p.bytes;
+    }
+  };
+  void* jobs[2]{};
+  std::exception_ptr error;
+  try {
+    jobs[0] = stripe_workers_->submit([&] { read(0); });
+    jobs[1] = stripe_workers_->submit([&] { read(1); });
+    read(2);
+  } catch (...) { error = std::current_exception(); }
+  // Even a failed submission or a short read cannot release the destination
+  // until every sibling has stopped writing it.
+  for (auto job : jobs) {
+    if (!job) continue;
+    try { stripe_workers_->wait(job); }
+    catch (...) { if (!error) error = std::current_exception(); }
+  }
+  if (error) std::rethrow_exception(error);
+  return true;
+}
+
 DgReadPool::DgReadPool(uint32_t threads, uint32_t landing_cap, bool reserve, uint32_t isolated)
     : landing_cap_(std::max<uint32_t>(landing_cap, 1)), threads_n_(std::max<uint32_t>(threads, 1)), isolated_(isolated), reserve_(reserve),
       limit_(threads_n_) {
+  if (const char* flag = std::getenv("DG_STRIPE_DEMAND")) {
+    require(!std::strcmp(flag, "0") || !std::strcmp(flag, "1"), SS_E_INVALID,
+            "DG_STRIPE_DEMAND must be 0 or 1");
+    stripe_demand_ = *flag == '1';
+  }
   try {
     if (isolated_) landing_cap_ = std::min(landing_cap_, isolated_);
     for (uint32_t i = 0; i < threads_n_ + isolated_; ++i) threads_.emplace_back([this, i] { work(i); });

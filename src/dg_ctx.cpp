@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <cstdio>
 #include <cstring>
 #include <atomic>
@@ -116,7 +117,7 @@ char* at(void* p, uint64_t off) { return static_cast<char*>(p) + off; }
 class DeviceTransport final : public DgTransport {
  public:
   DeviceTransport(const DgLayout& x, const std::vector<char*>& arena, int32_t* slot_of_dev, uint32_t* ready_dev,
-                const std::vector<char*>& blocks, char* staging, bool flush_ready)
+                std::vector<char*>& blocks, char* staging, bool flush_ready)
       : x_(x), arena_(arena), slot_of_(slot_of_dev), ready_(ready_dev), blocks_(blocks), staging_(staging), flush_ready_(flush_ready) {
 #ifdef TS_DG_HIP
   }
@@ -502,13 +503,19 @@ class DeviceTransport final : public DgTransport {
 
 #endif
  private:
+  void swap_host_blocks(int32_t a, int32_t b) override {
+    require(a >= 0 && b >= 0 && size_t(a) < blocks_.size() && size_t(b) < blocks_.size() &&
+            blocks_[size_t(a)] && blocks_[size_t(b)], SS_E_BACKEND, "invalid pinned block swap");
+    // chunks_ owns the allocations independently of this logical address table.
+    std::swap(blocks_[size_t(a)], blocks_[size_t(b)]);
+  }
   char* host_block(int32_t b) const { return b == -1 ? staging_ : blocks_[size_t(b)]; }
   const DgLayout& x_;
   std::vector<char*> arena_;
   int32_t* slot_of_;
   uint32_t* ready_;
   uint32_t* lm_ready_ = nullptr;  // layer tokens' part ready words (device address of the mapped words)
-  const std::vector<char*>& blocks_;
+  std::vector<char*>& blocks_;
   char* staging_;
 #ifndef TS_DG_HIP
   cudaStream_t s_[4]{};
@@ -1855,6 +1862,26 @@ class DeviceDgCtx final : public DgCtx {
   void read_unit(int layer, int unit, void* dst, bool hash, uint64_t* digest, DgLoadStats* stats = nullptr,
                  uint32_t reader = 0, char* const* parts = nullptr) {
     DgBounce& b = *bounces_[reader];
+    const auto& l = d_.layers[size_t(layer)];
+    if (reader && !stats && !x_.unit_subread && l.unit_bytes >= (8ull << 20)) {
+      DgReadPool::Range ranges[SS_DG_MAX_PARTS];
+      int locations = INT_MAX;
+      for (size_t i = 0; i < l.parts.size(); ++i) {
+        const auto& part = l.parts[i];
+        const auto& file = files_[size_t(part.source)];
+        const auto session = file->session();
+        locations = std::min(locations, session ? session->locations() : 1);
+        auto* out = parts ? parts[i] : at(dst, x_.part_offset[i]);
+        ranges[i] = {file.get(), out, part.offset + uint64_t(unit) * part.stride, part.bytes};
+      }
+      if (transport_->pool->read_striped(ranges, l.parts.size(), locations)) {
+        Xxh64 h;
+        if (hash)
+          for (size_t i = 0; i < l.parts.size(); ++i) h.update(ranges[i].dst, size_t(ranges[i].bytes));
+        if (digest) *digest = h.digest();
+        return;
+      }
+    }
     dg_read_unit(d_, files_, layer, unit, dst, b.p, b.bytes, hash, digest, stats, true, x_.unit_subread, parts);
   }
 

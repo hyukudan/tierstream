@@ -2110,7 +2110,30 @@ TEST(dg_cuda_disk_queue_auto) {
   }
 }
 
-TEST(dg_cuda_prefetch_landings) { make_resident_prefill("mkresland", true, true); }
+TEST(dg_cuda_prefetch_landings) {
+  make_resident_prefill("mkresland", true, true);
+  // Real pinned chunks, hashed input, device checksums and retained host
+  // copies. Reopen to exercise destruction after permuting the address table.
+  for (int pass = 0; pass < 2; ++pass) {
+    Rig r("landswap", 16, 4, 4, 10000, true, [](ss_options& o) {
+      sstest::dg_production_options(o);
+      o.dg_diag = 0;
+      o.dg_landing_blocks = 16;
+    }, nullptr, true, 64, sstest::dg_production_tiers);
+    if (!r.c) return;
+    const int32_t seed = 0, id = 17;
+    CHECK_OK(ss_dg_make_resident(r.c, 0, &seed, 1));
+    CHECK_OK(ss_dg_keep(r.c, 0, nullptr, 0));
+    for (int g = 0; g < r.m.G; ++g) CHECK_OK(ss_dg_prefetch_landings(r.c, g, &id, 1));
+    CHECK_EQ(r.token(false, false, nullptr, -1, {id}), 0);
+    const auto st = r.stats();
+    CHECK_EQ(st.landing_promoted, uint64_t(r.m.G));
+    CHECK_EQ(st.ram_promotions, uint64_t(r.m.G));
+    for (int g = 0; g < r.m.G; ++g) CHECK_OK(ss_check_unit(r.c, g, id));
+    CHECK_EQ(r.token(false, false, nullptr, -1, {id, 18, 20}), 0);
+    CHECK_OK(ss_test_dg_check(r.c));
+  }
+}
 // An error some other call left pending (non-sticky: cudaMemcpy with a null destination) is not the cache's: tokens
 // run exact with it pending, and it stays for its owner to read (the launches report only their own status).
 TEST(dg_cuda_stale_error_left_to_owner) {

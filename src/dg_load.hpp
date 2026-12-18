@@ -283,6 +283,9 @@ class DgReadPool {
     size_t queued = 0, landing_queued = 0;
   };
   Counts counts();
+  // False leaves dst untouched: the caller uses its normal covering/batched path.
+  struct Range { const SourceFile* file; char* dst; uint64_t off, bytes; };
+  bool read_striped(const Range* parts, size_t count, int locations);
   bool can_land() {
     std::lock_guard<std::mutex> lk(mu_);
     if (isolated_) return queue_.empty() && landing_.size() + landing_running_ < landing_cap_;
@@ -333,6 +336,9 @@ class DgReadPool {
   }
   std::list<Job*> queue_, landing_;  // demand reads, landing reads
   std::vector<std::unique_ptr<Job>> jobs_;  // submitted, not waited for yet
+  bool stripe_demand_ = true;
+  std::once_flag stripe_init_;
+  std::unique_ptr<DgReadPool> stripe_workers_;
   uint32_t running_ = 0, landing_running_ = 0, landing_cap_ = 1, threads_n_ = 1;
   uint32_t isolated_ = 0, running_hints_ = 0;
   bool stop_ = false, reserve_ = true;

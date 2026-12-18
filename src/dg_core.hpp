@@ -10,6 +10,7 @@
 
 #include <atomic>
 #include <exception>
+#include <stdexcept>
 #include <cstdint>
 
 #include "dg_score.hpp"
@@ -157,6 +158,8 @@ class DgTransport {
   // A landing read the core drops while it runs (its layer passed) stops at its next chunk (the transport may also
   // let it run to its end); still ended as usual (read_landing_end: aborted). Never throws. Default: nothing.
   virtual void read_landing_abort(void* handle) noexcept { (void)handle; }
+  // DMA captures the physical address at submission. Only logical ownership moves.
+  virtual void swap_host_blocks(int32_t, int32_t) { throw std::logic_error("host swap unsupported"); }
 };
 
 // dg_diag: the host time of the last boundary's phases (end_token), microseconds.
@@ -504,7 +507,7 @@ class DgCore {
   // must be multiples: SS_E_BACKEND otherwise), ranked by weighted row votes, then by the best rank; ahead = layer g + 1
   // already exported (nothing is issued: its demand covers). Landings on: a predicted file-homed unit (any branch, and
   // window_hint's priors) lands instead of a prefetch (a landing block, no slot, outside the prefetch budgets and
-  // l1_cap; no free landing block: the advice is dropped); a landing in flight or landed is left as it is.
+  // l1_cap). Multi-token advice refreshes recency and can replace a completed older prediction.
   void serve_prediction(uint32_t g_next, const uint32_t* pred, uint32_t n, uint32_t n_export = 0, bool ahead = false);
   // Test-only fault injection (tests/test_dg.cpp, the model checker): each must be caught.
   enum Mutation { kNoMutation = 0, kEntryBeforeCopy, kNoCover, kEarlyEventRecycle, kNoBankUnpublish,
@@ -726,6 +729,8 @@ class DgCore {
     int32_t land = -1;          // Landing / Landed: its landing block (0 .. landing_blocks - 1)
     bool rolling = false;  // hold across multipart boundaries until the target layer
     uint64_t prediction_bytes = 0;  // awaiting consumption or expiration
+    uint32_t older = kNone, newer = kNone;
+    uint32_t cold_index = kNone;
     uint32_t land_age = 0;      // Landed: boundaries passed since it landed
     uint64_t keep_drop = 0;     // dg_bank_keep: tokens + 1 when dropped to its file for a kept read (0 = not)
     bool keep_mid = false;      // dg_bank_keep 2: a kept read, homed at the middle of the pinned list at its release
@@ -774,7 +779,8 @@ class DgCore {
   void set_entry(uint32_t k, int32_t v);  // the mirror's entry, marked for the next upload (dg_core.cpp)
   void clear_marks();
   void upload();  // the marked layers' ranges, then the kDem sync
-  bool fetch_impl(uint32_t g, uint32_t unit, bool prefetch, bool budgeted);
+  struct Publication { DgTransport::Stream lane; uint32_t key; int32_t slot; };
+  bool fetch_impl(uint32_t g, uint32_t unit, bool prefetch, bool budgeted, Publication* defer = nullptr);
   void serve_prediction_impl(uint32_t g_next, const uint32_t* pred, uint32_t n, uint32_t n_export, bool ahead);
   void copy_in(DgTransport::Stream s, uint32_t k, int32_t slot, int32_t src);  // h2d + entry (kEntryBeforeCopy order)
   // three-tier, overlapped file misses: the reads begun and not ended, oldest first. Ending a record enqueues what its
@@ -846,6 +852,11 @@ class DgCore {
   // landing_ttl 0: after layer g's demand (ids = its export), its landings it did not demand leave their blocks
   void expire_layer_landings(uint32_t g, const uint32_t* ids, uint32_t n);
   void unland(uint32_t k);
+  void unlink_landed(uint32_t k);
+  void refresh_landed(uint32_t k);
+  uint32_t oldest_ = kNone, newest_ = kNone;
+  void seed_prompt();
+  std::vector<uint32_t> prompt_pass_, last_pass_, prompt_heat_, cold_;
   void reclaim_lands(bool synced = false);
   void score_history(uint32_t g);           // scored: serve_use's history update of layer g (union saved first)
   void rank_layer(uint32_t g);              // scored: score_layer's ranking (the public reference lists)

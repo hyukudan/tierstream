@@ -25,6 +25,7 @@
 #include "check.hpp"
 #include "dg_core.hpp"
 #include "dg_score.hpp"
+#include "dg_load.hpp"
 #include "errors.hpp"
 
 using ts::DgConfig;
@@ -76,6 +77,16 @@ class Scripted final : public DgTransport {
   void d2d(int32_t src, int32_t dst) override { fault("d2d"); push(kDem, {D2D, src, dst}); sync(kDem); }
   bool idle = true;
   bool disk_idle() override { return idle; }
+  unsigned swaps = 0;
+  void swap_host_blocks(int32_t a, int32_t b) override {
+    ++swaps;
+    for (size_t p = 0; p < parts_; ++p)
+      std::swap(block_[size_t(a) * parts_ + p], block_[size_t(b) * parts_ + p]);
+    // A queued DMA retains its original physical address.
+    for (auto& q : q_)
+      for (auto& op : q)
+        if (op.kind == H2D && op.b == b) op.b = a;
+  }
   void h2h(int32_t src, int32_t dst) override { fault("h2h"); push(kDem, {H2H, src, dst}); sync(kDem); }
   unsigned d2h_calls = 0;
   void d2h(int32_t slot, int32_t block) override {
@@ -7465,6 +7476,9 @@ TEST(dg_hotpin_first_touch_landing) {
   CHECK_EQ(r.core->stats().landing_promoted, 1u);
   CHECK_EQ(r.core->free_blocks(), 0u);
   CHECK(r.core->home(29) == DgCore::Home::Host);
+  CHECK_EQ(r.t->swaps, 1u);
+  const auto& ops = r.t->issued();
+  CHECK_EQ(std::count(ops.begin(), ops.end(), Scripted::H2H), 0);
   CHECK_EQ(r.core->stats().wb_issued_bytes, 0u);
 }
 
@@ -7542,7 +7556,7 @@ TEST(dg_landing_promotes_without_a_file_read) {
   CHECK(r.v.what.empty());
 }
 
-// No free landing block: the advice is dropped (a landing in flight or landed is never displaced). A landing survives
+// A fresh prediction protects a landing against lower-ranked advice. A landing survives
 // TTL - 1 boundaries (TTL 2: demanded in the next token, still from its block) and expires at the TTL-th.
 TEST(dg_landing_full_and_ttl) {
   const auto disk = land_disk();
@@ -7562,7 +7576,7 @@ TEST(dg_landing_full_and_ttl) {
   CHECK_EQ(s.landing_issued, 1u);
   CHECK_EQ(s.landing_dropped_full, 2u);
   CHECK(r.core->home(r.core->key(1, 5)) == DgCore::Home::Landed);  // one boundary passed (TTL 2)
-  token({8}, 5);  // the block is still 5's: 8 dropped; 5 demanded a token later, from its landing block
+  token({5, 8}, 5);  // refreshed 5 wins over 8, then serves demand
   CHECK_EQ(s.landing_dropped_full, 3u);
   CHECK_EQ(s.landing_promoted, 1u);
   CHECK_EQ(s.landing_expired, 0u);
@@ -8296,4 +8310,101 @@ TEST(dg_landing_layer_expiry_aborts_running_chunked_read) {
     r.verify();
     CHECK(r.v.what.empty());
   }
+}
+
+TEST(dg_prompt_cold_first_touch) {
+  const auto disk = disk_flags(32, 8, 12);
+  ResRig r({32}, 8, 4, 0, true, &disk, 4, 3, 0, [](DgConfig& c) {
+    c.hotpin = c.scored_auto = true;
+  });
+  r.t->set_eager(true);
+  r.core->make_resident(0, {0, 1}, {});
+  r.core->make_resident(0, {1}, {});
+  r.core->begin_token(++r.seq);
+  CHECK(r.core->heat(1) > r.core->heat(0));
+  serve_layer(r, 0, {12, 13, 14, 15});
+  r.core->end_token({});
+  r.verify();
+  CHECK(r.v.what.empty());
+  CHECK_EQ(r.core->stats().bank_kept, 4u);
+  CHECK_EQ(r.core->stats().disk_reads, 4u);
+  for (uint32_t k = 12; k < 16; ++k) CHECK(r.core->block_of(k) >= 0);
+  CHECK_EQ(r.core->stats().wb_issued_bytes, 0u);
+}
+
+TEST(dg_lru_async_four) {
+  const auto disk = land_disk();
+  ResRig r({24, 24, 24}, 24, 8, 1, true, &disk, 4, 3, 0, land_tweak(2, 4));
+  r.t->set_async_reads(true, 7);
+  r.t->hold_reads({30});
+  const int32_t ids[] = {5, 6, 7};
+  r.core->begin_token(++r.seq);
+  r.core->prefetch_landings(1, ids, 2);
+  r.core->end_token({});
+  CHECK(r.core->home(30) == DgCore::Home::Landing);
+  CHECK(r.core->home(29) == DgCore::Home::Landed);
+  r.core->begin_token(++r.seq);
+  r.core->prefetch_landings(1, ids + 2, 1);
+  CHECK(r.core->home(29) == DgCore::Home::File);
+  CHECK(r.core->home(30) == DgCore::Home::Landing);
+  CHECK(r.core->home(31) != DgCore::Home::File);
+  r.core->end_token({});
+  r.core->drain();
+  r.verify();
+}
+
+TEST(dg_three_way_demand_bytes) {
+  struct ReplicaSet final : ts::SourceFile {
+    std::vector<char> data;
+    mutable std::atomic<int> started{0}, completed{0};
+    uint64_t size() const override { return data.size(); }
+    bool direct() const override { return true; }
+    ts::FileIdentity identity() const override { return {}; }
+    uint64_t pread(void* dst, uint64_t n, uint64_t off) const override {
+      ++started;
+      const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+      while (started < 3 && std::chrono::steady_clock::now() < until) std::this_thread::yield();
+      if (started < 3 || n % 4096 || off % 4096 || uintptr_t(dst) % 4096) return 0;
+      std::memcpy(dst, data.data() + off, size_t(n));
+      ++completed;
+      return n;
+    }
+  } src;
+  constexpr size_t bytes = 18800640;
+  src.data.resize(bytes);
+  std::mt19937 rng(31);
+  for (auto& ch : src.data) ch = char(rng());
+  ts::DgBounce out(bytes, 4096);
+  ts::DgReadPool pool(3);
+  const ts::DgReadPool::Range range{&src, out.p, 0, bytes};
+  bool striped = false;
+  auto h = pool.submit([&] { striped = pool.read_striped(&range, 1, 3); });
+  pool.wait(h);
+  CHECK(striped);
+  CHECK_EQ(src.completed.load(), 3);
+  CHECK_EQ(std::memcmp(out.p, src.data.data(), bytes), 0);
+  CHECK(!pool.read_striped(&range, 1, 2));
+  constexpr size_t half = bytes / 2;
+  const ts::DgReadPool::Range reverse[] = {{&src, out.p, half, half}, {&src, out.p + half, 0, half}};
+  CHECK(pool.read_striped(reverse, 2, 3));
+  CHECK_EQ(std::memcmp(out.p, src.data.data() + half, half), 0);
+  CHECK_EQ(std::memcmp(out.p + half, src.data.data(), half), 0);
+}
+
+TEST(dg_ram_burst_before_publication) {
+  const auto disk = disk_flags(32, 8, 12);
+  ResRig r({32}, 8, 4, 0, true, &disk, 4, 3, 0, [](DgConfig& c) {
+    c.hotpin = c.scored_auto = true;
+  });
+  r.core->make_resident(0, {0}, {});
+  r.core->begin_token(++r.seq);
+  r.t->clear_issued();
+  serve_layer(r, 0, {15, 11, 10, 11});
+  const auto& ops = r.t->issued();
+  const auto pub = std::find(ops.begin(), ops.end(), Scripted::Entry);
+  CHECK(pub != ops.end());
+  CHECK_EQ(std::count(ops.begin(), pub, Scripted::H2D), 2);
+  r.core->end_token({});
+  r.verify();
+  CHECK(r.v.what.empty());
 }

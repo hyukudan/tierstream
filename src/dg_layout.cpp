@@ -380,8 +380,11 @@ DgLayout dg_layout(const Desc& d, const Plan& p, const ss_options& o) {
   // landing blocks only when the plan has a file tier (nothing to land otherwise; the planner charges them so too)
   x.L = x.F ? o.dg_landing_blocks : 0u;
   x.landing_queued = o.dg_landing_max_queued ? o.dg_landing_max_queued : 1u;
-  x.landing_ttl = o.dg_landing_ttl;  // (0: expiry at the target layer)
-  x.landing_chunk = o.dg_landing_chunk == 0xFFFFFFFFu ? 0u : o.dg_landing_chunk ? o.dg_landing_chunk : 4u << 20;
+  x.landing_ttl = o.dg_landing_ttl;
+  unsigned long ttl = 0;
+  if (x.L && !x.landing_ttl)
+    x.landing_ttl = env_count("DG_LANDING_TTL", 1024, &ttl) ? uint32_t(ttl) : (x.L >= 16 ? 4u : 0u);
+  x.landing_chunk = o.dg_landing_chunk == 0xFFFFFFFFu ? 0u : o.dg_landing_chunk ? o.dg_landing_chunk : 1u << 20;
 
   // Scored eviction: the weights, the per-layer bound and the table size (checked), the profile (every rule of its
   // format; the context loads it before the service starts).
