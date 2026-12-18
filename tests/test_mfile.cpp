@@ -14,6 +14,7 @@
 #include <thread>
 
 #include "check.hpp"
+#include "tierstream/subset_lease.hpp"
 #include "desc.hpp"
 #include "dg_load.hpp"
 #include "errors.hpp"
@@ -198,6 +199,25 @@ StripeManifest small_manifest() {
 }
 }  // namespace
 
+TEST(subset_out_of_order) {
+  using Stage = ts::SubsetStage;
+  ts::SubsetSlot slow(0), fast(1);
+  ts::SubsetLease a{}, b{};
+  auto s = slow.begin(12, 8), f = fast.begin(12, 8);
+  int event = 0;
+  auto exact = [](uint64_t n) { return n; };
+  CHECK(slow.load(s, Stage::FULL_READY, exact));
+  CHECK(!slow.acquire(s, Stage::FULL_READY, a));
+  CHECK(fast.load(f, Stage::GU_READY, exact, &event));
+  CHECK(fast.acquire(f, Stage::GU_READY, b) && b.event == &event);
+  CHECK(!fast.load(f, Stage::FULL_READY, [](uint64_t n) { return n - 1; }));
+  CHECK(!fast.retire(f) && !fast.begin(12));
+  CHECK(fast.release(b) && fast.retire(f));
+  CHECK(slow.load(s, Stage::GU_READY, exact));
+  CHECK(slow.acquire(s, Stage::FULL_READY, a));
+  CHECK(slow.release(a) && slow.retire(s));
+}
+
 TEST(manifest_roundtrip_and_rejections) {
   StripeManifest m = small_manifest();
   std::string text = stripe_manifest_write(m);
@@ -322,6 +342,34 @@ TEST(mfile_reads_and_capi) {
   c.struct_size = sizeof c;
   CHECK_OK(ss_mfile_get_counters(f, &c));
   CHECK(c.bytes[1] > 0);
+  using Stage = ts::SubsetStage;
+  ts::SubsetSlot slot(7);
+  ts::SubsetLease gu{}, full{};
+  const auto g = slot.begin(12288, 8192);
+  auto* dst = static_cast<char*>(static_cast<void*>(span.p));
+  ts_mfile_io first[] = {{dst, 0, 4096}, {dst + 4096, 8192, 4096}};
+  ts_mfile_io down{dst + 8192, 4096, 4096};
+  CHECK(slot.load(g, Stage::GU_READY, f, first, 2));
+  CHECK(slot.acquire(g, Stage::GU_READY, gu));
+  CHECK(!slot.acquire(g, Stage::GU_READY, full));
+  CHECK(!slot.acquire(g, Stage::FULL_READY, full));
+  CHECK(std::memcmp(dst + 4096, t.bytes.data() + 8192, 4096) == 0);
+  CHECK(slot.load(g, Stage::FULL_READY, f, &down, 1));
+  CHECK(slot.acquire(g, Stage::FULL_READY, full));
+  CHECK(slot.release(full) && !slot.retire(g));
+  CHECK(slot.release(gu) && slot.retire(g));
+
+  const auto opaque = slot.begin(4096);
+  CHECK(!slot.release(gu) && !slot.retire(g));
+  CHECK(!slot.load(g, Stage::FULL_READY, f, &down, 1));
+  CHECK(!slot.acquire(opaque, Stage::GU_READY, gu));
+  CHECK(slot.load(opaque, Stage::FULL_READY, f, &down, 1));
+  CHECK(slot.acquire(opaque, Stage::GU_READY, gu) && slot.release(gu));
+  CHECK(slot.acquire(opaque, Stage::FULL_READY, full) && slot.release(full));
+  CHECK(slot.retire(opaque));
+  const auto bad = slot.begin(4096);
+  CHECK(!slot.load(bad, Stage::FULL_READY, f, &io, 1));  // padded EOF
+  CHECK(!slot.acquire(bad, Stage::FULL_READY, full) && slot.retire(bad));
   ss_mfile_close(f);
   CHECK(ss_mfile_pread(nullptr, data.p, 4096, 0, &got) == SS_E_INVALID);
   CHECK(std::strlen(ss_last_error()) > 0);
