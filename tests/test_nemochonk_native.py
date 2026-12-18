@@ -16,8 +16,8 @@ def test_production_shape():
     assert nc.UNIT_BYTES == 11_698_176
 
 
-@pytest.fixture
-def shards(tmp_path, monkeypatch):
+@pytest.fixture(params=["logical", "packed"])
+def shards(tmp_path, monkeypatch, request):
     monkeypatch.setattr(nc, "BLOCKS", ("layers.5", "mtp_layers.0"))
     monkeypatch.setattr(nc, "N_EXPERTS", 32)
     monkeypatch.setattr(nc, "H_HIDDEN", 512)
@@ -44,6 +44,10 @@ def shards(tmp_path, monkeypatch):
                     headers[shard][key] = dict(dtype="F8_E8M0" if scale else "I4",
                                                shape=[rows, cols // 32 if scale else cols],
                                                data_offsets=[lo, lo + length])
+                    if request.param == "packed":
+                        headers[shard][key]["dtype"] = "U8"
+                        if not scale:
+                            headers[shard][key]["shape"][1] //= 2
             expected[layer, expert] = raw
     for i, header in enumerate(headers):
         encoded = json.dumps(header).encode()

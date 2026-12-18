@@ -50,7 +50,11 @@ def resolve(stack, root):
         f, header, base, size = shards[path]
         t = header[key]
         lo, hi = t["data_offsets"]
-        if (t["dtype"] != dtype or t["shape"] != shape or
+        # Converted checkpoints expose the packed bytes as U8.
+        wire_shape = [shape[0], shape[1] // 2] if dtype == "I4" else shape
+        valid = ((t["dtype"] == dtype and t["shape"] == shape) or
+                 (t["dtype"] == "U8" and t["shape"] == wire_shape))
+        if (not valid or
                 type(lo) is not int or type(hi) is not int or
                 lo < 0 or hi - lo != length or base + hi > size):
             raise ValueError(f"invalid tensor {key}")
