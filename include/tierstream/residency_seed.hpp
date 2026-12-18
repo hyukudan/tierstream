@@ -17,9 +17,18 @@ struct ResidencySeed {
   std::string sha256;
   std::vector<uint32_t> units;
   std::vector<uint32_t> pinned, hot;
+  // Optional parallel usage counts. Stable ties preserve the supplied ranking.
+  std::vector<uint64_t> counts{};
 
   std::vector<uint32_t> order() const {
     auto result = hot;
+    if (!counts.empty()) {
+      if (counts.size() != hot.size()) throw std::invalid_argument("residency count mismatch");
+      std::vector<size_t> indices(hot.size());
+      for (size_t i = 0; i < indices.size(); ++i) indices[i] = i;
+      std::stable_sort(indices.begin(), indices.end(), [&](size_t a, size_t b) { return counts[a] > counts[b]; });
+      for (size_t i = 0; i < indices.size(); ++i) result[i] = hot[indices[i]];
+    }
     std::unordered_set<uint32_t> seen(hot.begin(), hot.end());
     uint32_t base = 0;
     for (auto n : units) {
@@ -35,8 +44,9 @@ namespace seed_detail {
 inline void check(bool ok) {
   if (!ok) throw std::invalid_argument("invalid residency seed or model mismatch");
 }
-inline uint32_t number(const std::string& s) {
-  uint32_t n = 0;
+template <typename T = uint32_t>
+inline T number(const std::string& s) {
+  T n = 0;
   auto end = s.data() + s.size();
   auto r = std::from_chars(s.data(), end, n);
   check(r.ec == std::errc{} && r.ptr == end);
@@ -64,6 +74,7 @@ inline void write_residency_seed(std::ostream& out, const ResidencySeed& s) {
   using namespace seed_detail;
   const auto base = offsets(s);
   check(!s.hot.empty() || !s.pinned.empty());
+  check(s.counts.empty() || s.counts.size() == s.hot.size());
   std::ostringstream data;
   data << "tierstream-residency-v2 sha256=" << s.sha256 << " layers=" << s.units.size()
        << " experts=" << geometry(s.units) << " pinned=" << s.pinned.size() << " n=" << s.hot.size() << '\n';
@@ -72,7 +83,9 @@ inline void write_residency_seed(std::ostream& out, const ResidencySeed& s) {
     for (auto k : *ids) {
       check(k < base.back() && seen.insert(k).second);
       auto l = std::upper_bound(base.begin(), base.end(), k) - base.begin() - 1;
-      data << l << ':' << k - base[l] << '\n';
+      data << l << ':' << k - base[l];
+      if (ids == &s.hot && !s.counts.empty()) data << ':' << s.counts[seen.size() - 1];
+      data << '\n';
     }
   }
   if (!(out << data.str())) throw std::runtime_error("cannot write residency seed");
@@ -112,7 +125,12 @@ inline ResidencySeed read_residency_seed(std::istream& in, const std::string& sh
       } else {
         const auto sep = token.find(':');
         check(sep != std::string::npos);
-        auto l = number(token.substr(0, sep)), u = number(token.substr(sep + 1));
+        const auto weight = token.find(':', sep + 1);
+        if (weight != std::string::npos) {
+          check(ids == &s.hot);
+          s.counts.push_back(number<uint64_t>(token.substr(weight + 1)));
+        }
+        auto l = number(token.substr(0, sep)), u = number(token.substr(sep + 1, weight - sep - 1));
         check(l < units.size() && u < units[l]);
         k = base[l] + u;
       }
@@ -120,6 +138,7 @@ inline ResidencySeed read_residency_seed(std::istream& in, const std::string& sh
       ids->push_back(k);
     }
   }
+  check(s.counts.empty() || s.counts.size() == n);
   check(!(in >> token) && in.eof() && !in.bad());
   return s;
 }

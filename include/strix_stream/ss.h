@@ -862,8 +862,8 @@ typedef struct ss_dg_stats {
    * dg_disk_tier, and 0 for an explicit dg_disk_queue: not counted) */
   uint32_t disk_queue_resolved, disk_locations;
   /* appended, the two-stage file prefetch (SS_DG_LANDING; all 0 when off): landing_issued = landing reads begun for
-   * predictions of file-homed units; landing_promoted = demand misses served from a landing block (one host-to-device
-   * copy, no file read; also in fetched), landing_late = those whose landing read was still in flight (waited for,
+   * predictions of file-homed units; landing_promoted = landing blocks consumed by demand (in fetched) or
+   * make_resident (in resident_units), without another file read, landing_late = those whose landing read was still in flight (waited for,
    * landing_wait_ns of host time); landing_expired = landed units not demanded within dg_landing_ttl tokens, back to
    * their file; landing_dropped_full = predictions dropped with no free landing block; landing_read_bytes = the bytes
    * of completed landing reads (not in disk_read_bytes; disk_reads counts the other file reads only) */
@@ -1399,16 +1399,19 @@ SS_API int ss_budget_ledger_within_caps(const ss_budget_ledger* l);
    g becomes exactly ids (replacing any keep of g); n = 0 releases, as ss_dg_keep(c, g, NULL, 0) does. Every keep stays
    protected during the call, g's current one included (replaced only on success). SS_E_CAPACITY, with nothing changed,
    when n + the other kept units (every layer's ss_dg_keep / make_resident set, g's current one included, distinct, not
-   in ids) + the spare target > the persistent slots (residents + billed spares; the bank slots and the guard are never
+   in ids) + the spare target (zero for transient prefill) > the persistent slots (residents + billed spares; the bank slots and the guard are never
    kept), when the slots that are free or hold an evictable unit cannot take the missing units, or (two-tier) when no
-   free slot and no free pinned block exist to start with. Otherwise it drains every read, copy and write-back, then
+   free slot and no free pinned block exist to start with. Otherwise it drains required reads, copies and write-backs, then
    units of g already on the device stay, the others take free slots, else evict device units no layer keeps in the
    policy's order (LRU: least recent first; SCORED / SCORED_AUTO: the boundary's score order) with the boundary's
    lower-tier rules (a clean copy back to its block, a write-back into a free pinned block, three-tier: a pinned unit
    dropped to its file for that block, else the victim to its file; with dg_clean_evict the victim goes to its file
    instead of displacing a pinned unit), and copies the rest in from their pinned blocks or files (up to
    min(dg_disk_queue, dg_disk_staging) file reads in flight, ended as they finish; the copied units become the most
-   recent in the order of ids). Counted in ss_dg_stats.resident_* and mkres_*. A held set is never exported: the next steps leave g
+   recent in the order of ids). With DG_PREFILL_TRANSIENT=1 at open (disk tier), make_resident borrows free
+   slots including spares and recycles only unheld prompt copies. Existing device residents and host homes stay
+   intact. Size groups to fit alongside all holds or expect SS_E_CAPACITY. Released copies are reclaimed at the
+   next token boundary. Counted in ss_dg_stats.resident_* and mkres_*. A held set is never exported: the next steps leave g
    out of the export / wait sequence (rows ignored) and read its kept ids through ss_dg_slot (any other id reads the
    guard and fails the token). Release it (ss_dg_keep(c, g, NULL, 0)) before g is exported again. Usage per layer:
    make_resident(g, all units), one step exporting no other layer (rows_per_layer[h] = 0 for h != g), release; several

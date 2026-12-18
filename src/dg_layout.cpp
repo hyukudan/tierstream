@@ -440,6 +440,7 @@ DgLayout dg_layout(const Desc& d, const Plan& p, const ss_options& o) {
   x.bounce_readers = hb.bounce_readers;
   const uint64_t bounce_total = hb.bounce_total();
   x.load_serial = uma || env_flag("DG_LOAD_SERIAL", false);
+  x.prefill_ring = x.disk_tier && env_flag("DG_PREFILL_TRANSIENT", false);
   x.hotpin = x.disk_tier && x.scored && env_flag("DG_HOTPIN", true);
   x.pf_legacy = env_flag("DG_PF_LEGACY", true);  // the previous admission until measured
   x.staging_bytes = hb.staging;

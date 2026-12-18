@@ -7556,8 +7556,49 @@ TEST(dg_landing_read_failure) {
   }
 }
 
+TEST(dg_prefill_ring) {
+  const auto disk = land_disk();
+  ResRig r({24, 24, 24}, 24, 8, 8, true, &disk, 4, 3, 0, [](DgConfig& c) {
+    c.prefill_ring = c.hotpin = c.scored_auto = true;
+    c.landing_blocks = 2;
+    c.landing_ttl = 2;
+  }, {0});
+  r.token({{1, 2}, {}, {}}, {1, 0, 0}, {});
+  const auto original = r.core->table();
+  const int32_t id = 4;
+  r.t->set_async_reads(true, 7);
+  std::vector<uint32_t> held;
+  for (uint32_t g : {1u, 2u}) {
+    for (uint32_t u = 0; u < 24; u += 4) {
+      std::vector<uint32_t> batch{u, u + 1, u + 2, u + 3};
+      if (u == 4 && g == 1) {
+        r.t->queue_reads({28});
+        r.core->prefetch_landings(1, &id, 1);
+        CHECK_EQ(r.core->landings_in_flight(), 1u);
+      }
+      r.core->make_resident(g, batch, held);
+      for (auto k : held) CHECK(r.core->slot_of(k) >= 0);
+      held = r.keys_of(g, batch);
+      if (u == 4 && g == 1) {
+        CHECK_EQ(r.core->stats().landing_promoted, 1u);
+        CHECK_EQ(r.core->stats().landing_late, 1u);
+        CHECK(!error_of([&] { r.core->make_resident(g, {8, 9, 10, 11, 12}, held); }, SS_E_CAPACITY).empty());
+      }
+      for (uint32_t k = 0; k < 24; ++k) CHECK_EQ(r.core->slot_of(k), original[k]);
+      for (uint32_t k = 24; k < 28; ++k) CHECK(r.core->block_of(k) >= 0);
+      r.verify();
+    }
+  }
+  r.token({{}, {}, {}}, {0, 0, 0}, held, held);
+  r.token({{1}, {}, {}}, {1, 0, 0}, {});
+  CHECK(r.core->table() == original);
+  CHECK_EQ(r.core->stats().wb_issued_bytes, 0u);
+  CHECK_EQ(r.core->stats().expert_d2h_bytes, 0u);
+  r.verify();
+}
+
 // make_resident of a landed unit copies it from its landing block (as from a pinned block: no file read), the block
-// free once the copy landed; counted only in resident_*. The other landing expires on schedule.
+// free once the copy landed; counted in resident_* and landing_promoted. The other landing expires on schedule.
 TEST(dg_landing_make_resident) {
   const auto disk = land_disk();
   ResRig r({24, 24, 24}, 24, 8, 8, false, &disk, 4, 3, 0u, land_tweak(2, 2));
@@ -7580,7 +7621,9 @@ TEST(dg_landing_make_resident) {
   CHECK_EQ(s.mkres_file_reads - s0.mkres_file_reads, 0u);
   CHECK_EQ(r.t->reads(), reads0);
   CHECK_EQ(s.resident_units - s0.resident_units, 2u);
-  CHECK(landing_counts(s) == landing_counts(s0));
+  auto expected = s0;
+  ++expected.landing_promoted;
+  CHECK(landing_counts(s) == landing_counts(expected));
   CHECK_EQ(r.core->landing_free(), 1u);
   CHECK_EQ(r.core->landing_units(), 1u);
   r.verify();
@@ -7746,7 +7789,7 @@ TEST(dg_landing_runs) {
     const uint64_t accounted = s.landing_promoted + s.landing_expired + s.landing_expired_layer + s.landing_failed +
                                s.landing_cancelled + o.landed_end;
     if (exact) CHECK_EQ(s.landing_issued, accounted);
-    else CHECK(s.landing_issued >= accounted);  // (make_resident copies landed units: counted in resident_* only)
+    else CHECK(s.landing_issued >= accounted);
     CHECK_EQ(s.landing_read_bytes + s.landing_aborted_bytes,
              (s.landing_issued - s.landing_failed - s.landing_cancelled) * 8192u);
     CHECK_EQ(s.landing_yields * 4096u, s.landing_aborted_bytes);  // (the script: one yield, 4096 bytes per abort)

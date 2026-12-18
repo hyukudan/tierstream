@@ -2096,6 +2096,7 @@ class DeviceDgCtx final : public DgCtx {
     c.wb_on_d2h = o_.dg_wb_stream == 1;
     c.wb_layer_bytes = o_.dg_wb_layer_bytes;
     c.wb_max_outstanding = o_.dg_wb_max_outstanding;
+    c.prefill_ring = x_.prefill_ring;
     c.hotpin = x_.hotpin;
     c.scored = x_.scored;  // scored eviction (dg_layout resolved and checked the weights)
     c.scored_auto = o_.policy == SS_POLICY_SCORED_AUTO;

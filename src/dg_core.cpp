@@ -60,7 +60,8 @@ DgCore::DgCore(const DgConfig& cfg, DgTransport* t) : c_(cfg), t_(t) {
   require(t_->parts() >= 1, SS_E_INVALID, "device-gated: a unit without parts");
   for (uint32_t p = 0; p < t_->parts(); ++p) unit_bytes_ += t_->part_bytes(p);
   apply_wb_defer();
-  if (c_.hotpin && c_.disk_tier) {
+  require(!c_.prefill_ring || c_.disk_tier, SS_E_INVALID, "transient prefill requires disk tier");
+  if ((c_.hotpin || c_.prefill_ring) && c_.disk_tier) {
     // Every settled host source is a reclaimable CLEAN_SHADOW. This also
     // covers make_resident, placement rounds and layer-major evictions.
     c_.file_backed = true;
@@ -218,6 +219,7 @@ void DgCore::to_lower(uint32_t k, bool cold) {
   Entry& x = e_[k];
   x.slot = -1;
   x.transient = false;
+  x.prefill = false;
   if (x.backed) {
     x.backed = false;
     --backed_;
@@ -626,6 +628,17 @@ void DgCore::erase_landing(size_t i) {
   landing_[i] = landing_.back();
   e_[landing_[i].key].landing_index = uint32_t(i);
   landing_.pop_back();
+}
+
+void DgCore::join_landing(size_t i) {
+  const bool late = !t_->read_unit_done(landing_[i].handle);  // (a completed one: landed, not late)
+  const auto t0 = std::chrono::steady_clock::now();
+  const bool ok = end_landing(i);  // (failed: the key is file-homed again and read below as any file miss)
+  if (late) {
+    st_.landing_wait_ns += uint64_t(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+    if (ok) ++st_.landing_late;
+  }
 }
 
 bool DgCore::end_landing(size_t i) {
@@ -1332,14 +1345,7 @@ bool DgCore::fetch_impl(uint32_t g, uint32_t unit, bool prefetch, bool budgeted)
     if (prefetch) return false;  // a landing is promoted by a demand only: an advice never takes a slot for it
     if (x.home == Home::Landing) {  // its read ends now (out of order; the transport starts it if still queued)
       const size_t i = x.landing_index;
-      const bool late = !t_->read_unit_done(landing_[i].handle);  // (a completed one: landed, not late)
-      const auto t0 = std::chrono::steady_clock::now();
-      const bool ok = end_landing(i);  // (failed: the key is file-homed again and read below as any file miss)
-      if (late) {
-        st_.landing_wait_ns += uint64_t(
-            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
-        if (ok) ++st_.landing_late;
-      }
+      join_landing(i);
     }
   }
   if (!prefetch && x.landing_error) std::rethrow_exception(x.landing_error);
@@ -1975,6 +1981,24 @@ void DgCore::end_token(const std::vector<uint32_t>& keep, uint32_t rows) {
       if (k < keys_) keep_mask[k] = 1;
   }
   auto kept = [&](uint32_t k) { return fixed(k) || (!keep_mask.empty() && keep_mask[k] && mut_ != kIgnoreKeep); };
+  // Reclaim released prompt slots before scoring. A held slot is still
+  // borrowed and must not force a compensating eviction at this boundary.
+  size_t borrowed = 0;
+  if (c_.prefill_ring) {
+    for (uint32_t k = 0; k < keys_; ++k) {
+      auto& x = e_[k];
+      if (!x.prefill || x.home != Home::Device) continue;
+      if (kept(k)) {
+        ++borrowed;
+        continue;
+      }
+      free_slots_.push_back(x.slot);
+      unlink(k);
+      --on_device_;
+      to_lower(k);
+      set_entry(k, -1);
+    }
+  }
   // Reject marginal promotions while their original block or file is
   // still valid. Each rejected demand returns one spare without D2H.
   // Rank globally so multiple candidates cannot claim the same victim.
@@ -1993,7 +2017,7 @@ void DgCore::end_token(const std::vector<uint32_t>& keep, uint32_t rows) {
   }
   if (!coming_.empty() && (filter || (c_.scored && c_.scored.hysteresis && lm_g_ == kNone &&
                                       (!c_.scored_auto || rows > 1)))) {
-    const size_t available = free_slots_.size() + pending_writebacks();
+    const size_t available = free_slots_.size() + pending_writebacks() + borrowed;
     if (available < c_.spare_target) {
       auto eligible = [&](uint32_t k) {
         const auto& x = e_[k];
@@ -2116,7 +2140,7 @@ void DgCore::end_token(const std::vector<uint32_t>& keep, uint32_t rows) {
       else rank_layer(g);
     }
   if (probe_) probe_();
-  const size_t base = free_slots_.size() + pending_writebacks();
+  const size_t base = free_slots_.size() + pending_writebacks() + borrowed;
   victims_.clear();
   size_t got = 0;  // accepted victims: write-backs (victims_) and three-tier / inclusive drops (no copy)
   bool short_blocks = false;
@@ -2646,11 +2670,13 @@ DgCore::ResidentResult DgCore::make_resident(uint32_t g, const std::vector<uint3
       other[k] = 1;
       ++n_other;
     }
-  // capacity: the kept units of every layer leave the spare target free for the boundaries
-  const uint64_t cap = uint64_t(c_.persistent_slots) - c_.spare_target;
+  // Ring calls borrow the boundary reserve. Every pre-existing device resident
+  // is protected, including low-frequency keys and outstanding prefetches.
+  const uint32_t reserve = c_.prefill_ring ? 0 : c_.spare_target;
+  const uint64_t cap = uint64_t(c_.persistent_slots) - reserve;
   require(ids.size() + n_other <= cap, SS_E_CAPACITY,
           "ss_dg_make_resident: " + std::to_string(ids.size()) + " units of gated layer " + std::to_string(g) + " + " +
-              std::to_string(n_other) + " other kept units + the spare target " + std::to_string(c_.spare_target) +
+              std::to_string(n_other) + " other kept units + the spare target " + std::to_string(reserve) +
               " exceed the " + std::to_string(c_.persistent_slots) + " persistent slots");
   // the slots it can use: free ones, the ones write-backs in flight will free, eligible victims (prior prefetches still
   // coming and the other layers' kept units are not)
@@ -2660,7 +2686,10 @@ DgCore::ResidentResult DgCore::make_resident(uint32_t g, const std::vector<uint3
     require(x.home != Home::Bank, SS_E_BACKEND, "ss_dg_make_resident: a bank unit between tokens");
     if (x.home == Home::Evicting) ++evicting;
     if (want[k]) need += x.home != Home::Device && x.home != Home::Coming ? 1u : 0u;
-    else if (x.home == Home::Device && !other[k]) ++eligible_n;
+    else if (x.home == Home::Device && !other[k]) {
+      if (c_.prefill_ring && !x.prefill) other[k] = 1;
+      else ++eligible_n;
+    }
   }
   for (const Writeback& w : wbs_) discarded += w.discard ? 1u : 0u;
   const size_t free_after = free_slots_.size() + evicting;
@@ -2762,6 +2791,7 @@ DgCore::ResidentResult DgCore::make_resident(uint32_t g, const std::vector<uint3
     x.home = Home::Device;
     x.slot = slot;
     x.block = -1;
+    x.prefill = c_.prefill_ring;
     recent.done[in_pos.at(k)] = 1;  // the most recent, at the call's exit
     ++on_device_;
     ++r.copied;
@@ -2842,7 +2872,7 @@ DgCore::ResidentResult DgCore::make_resident(uint32_t g, const std::vector<uint3
         if (!x.backed && free_blocks_.empty() && !c_.disk_tier) break;  // (two-tier: progress is guaranteed above)
         // a clean copy (its block is its home again) or, three-tier with no block to free (dg_clean_evict: none free),
         // its file: no copy
-        const bool clean = !x.backed && clean_now();
+        const bool clean = !x.backed && (c_.prefill_ring || clean_now());
         const bool no_copy = x.backed || clean || (free_blocks_.empty() && !drop_host_lru(&hold, false));
         if (clean) count_clean();
         int32_t b = -1;
@@ -2875,7 +2905,7 @@ DgCore::ResidentResult DgCore::make_resident(uint32_t g, const std::vector<uint3
       require(!free_slots_.empty(), SS_E_BACKEND, "ss_dg_make_resident: no slot for a unit");
       const uint32_t k = in[next];
       Entry& x = e_[k];
-      if (x.home == Home::Landing) end_landing(x.landing_index);
+      if (x.home == Home::Landing) join_landing(x.landing_index);
       if (x.landing_error) {
         io_error = true;
         std::rethrow_exception(x.landing_error);
@@ -2898,6 +2928,7 @@ DgCore::ResidentResult DgCore::make_resident(uint32_t g, const std::vector<uint3
         const int32_t l = x.land;
         transfer(k, slot, land_block(l));
         ++next;
+        ++st_.landing_promoted;
         released_lands.push_back(l);
         land_owner_[size_t(l)] = kNone;
         x.land = -1;
@@ -3335,7 +3366,7 @@ bool DgCore::same_open_state(const DgCore& b) const {
                     c.prefetch_reserve_auto, c.prefetch_per_layer, c.prefetch_per_token, c.wb_defer, c.wb_on_d2h,
                     c.wb_layer_bytes, c.wb_max_outstanding, c.disk_tier, c.disk_prefetch, c.home_blocks,
                     c.disk_staging, c.inclusive, c.disk_queue, c.clean_evict, c.file_backed, c.pf_revert, c.pf_strict,
-                    c.hotpin, c.pf_legacy, c.landing_blocks, c.landing_ttl, c.bank_keep);
+                    c.prefill_ring, c.hotpin, c.pf_legacy, c.landing_blocks, c.landing_ttl, c.bank_keep);
   };
   auto wp = [](const DgWinpf& w) {
     return std::tie(w.enable, w.prior_layers, w.prior_cap, w.prior_pmin, w.l1_cap, w.l1_min_votes, w.l1_pmin,
@@ -3344,7 +3375,7 @@ bool DgCore::same_open_state(const DgCore& b) const {
   auto entry = [](const Entry& x) {
     return std::tie(x.home, x.slot, x.block, x.prev, x.next, x.in_list, x.wb_pending, x.via_prefetch, x.used,
                     x.pf_kind, x.pf_late, x.pf_bucket, x.demand_epoch, x.lru_stamp, x.backed, x.in_hlist, x.hprev,
-                    x.hits, x.heat, x.score_epoch, x.touch_epoch, x.transient, x.rolling, x.hnext, x.land, x.land_age, x.hfront, x.keep_mid);
+                    x.hits, x.heat, x.score_epoch, x.touch_epoch, x.prefill, x.transient, x.rolling, x.hnext, x.land, x.land_age, x.hfront, x.keep_mid);
   };
   if (cfg(c_) != cfg(b.c_) || wp(wp_) != wp(b.wp_) || e_.size() != b.e_.size()) return false;
   if (std::tie(hhead_, htail_, hmid_, hfront_n_, on_host_, on_file_, backed_) !=

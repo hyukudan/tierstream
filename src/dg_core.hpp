@@ -184,6 +184,7 @@ struct DgConfig {
   // Scored eviction (SS_POLICY_SCORED, docs/design.md §3.8): the boundary's victims in score order instead of the
   // recency tail. Integer weights out of 1000 (sum 1000); max_ids = the most ids one export can hold (the unions).
   DgScoring scored;
+  bool prefill_ring = false;
   bool hotpin = false;  // DG_HOTPIN, resolved at open
   bool scored_auto = false;
   bool boundary_score = false;  // context: bounded selection of eligible keys; false keeps the public reference
@@ -704,6 +705,7 @@ class DgCore {
     uint64_t score_epoch = 0, touch_epoch = 0;
     uint32_t heat = 0, landing_index = 0;
     uint16_t hits = 0;  // distinct demand epochs, retained even at Home::File
+    bool prefill = false;  // borrowed persistent slot, reclaim before decode victims
     bool transient = false;
     uint64_t demand_epoch = 0;  // scored: the epoch of its last demand use (0 = never; place / seed / prefetch: 0)
     uint64_t lru_stamp = 0;     // scored: the recency list position (unique; larger = nearer the head)
@@ -821,6 +823,7 @@ class DgCore {
   void enqueue_landing(uint32_t k);
   bool land(uint32_t k);  // false only under disk pressure (retry rolling advice)
   bool end_landing(size_t i);
+  void join_landing(size_t i);
   void end_landings(const std::function<bool(uint32_t)>& pick);  // the records whose key pick accepts, oldest first
   void poll_landings(size_t max = SIZE_MAX);  // the completed ones among the `max` oldest (never blocks)
   void cancel_landings();  // the ones not running: back to their files, no (further) read (landing_cancelled)

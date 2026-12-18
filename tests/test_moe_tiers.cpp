@@ -55,6 +55,52 @@ static void compare(bool nemo, bool ep, bool cuda, unsigned rows, unsigned gib) 
   ts_plan* p = nullptr;
   ts_budget b{};
   ts_options o{};
+  if (!ep && !nemo && rows == 1) {
+    tierstream::moe::MoeTierConfig cfg;
+    cfg.skew_aware = true;
+    cfg.weights.assign(layers, 100);
+    cfg.weights[0] = 165;
+    cfg.min_per_layer = 1;
+    cfg.max_per_layer = width;
+    std::vector<uint32_t> ranked;
+    for (unsigned u = 0; u < width; ++u) {
+      for (unsigned l = 0; l < layers; ++l) {
+        if (l == 15 || l == 19) {
+          if (2 * u < width) {
+            ranked.push_back(l * width + 2 * u);
+            ranked.push_back(l * width + 2 * u + 1);
+          }
+        } else ranked.push_back(l * width + u);
+      }
+    }
+    auto plan = [&] {
+      return cuda ? tierstream::moe::plan_discrete(d, gib * GiB, 96 * GiB, ranked, b, o, &p, rows, nullptr, cfg)
+                  : tierstream::moe::plan_uma(d, gib * GiB, ranked, b, o, &p, rows, cfg);
+    };
+    CHECK_OK(plan());
+    if (p) {
+      std::vector<unsigned> slots(layers);
+      bool disk = false, host = false;
+      for (auto k : ranked) {
+        const auto tier = ts_plan_unit_tier(p, k / width, k % width);
+        if (tier == TS_TIER_DISK) disk = true;
+        else {
+          CHECK(!disk);
+          if (tier == TS_TIER_PINNED) host = true;
+          else {
+            CHECK(!host);
+            ++slots[k / width];
+          }
+        }
+      }
+      CHECK(disk && host == cuda);
+      CHECK(slots[15] > slots[0] && slots[19] > slots[0]);
+      ts_plan_free(p);
+      p = nullptr;
+    }
+    cfg.max_per_layer = 1;
+    CHECK(plan() == TS_E_CAPACITY && !p);
+  }
   if (ep) {
     ds41::strix_ep2::Rank r{};
     CHECK_OK(ds41::strix_ep2::plan(d, 1, rows, gib * GiB, hot, r, &p));

@@ -30,6 +30,10 @@ struct MoeTierConfig {
   // Specify a prefix of hot OR explicit rank-local flat keys.
   uint32_t pin_planned = 0;
   std::vector<uint32_t> fixed_ids;
+  // Pass ResidencySeed::order(). Disregard static weights and keep the global
+  // device+host prefix intact. Device bounds include fixed keys.
+  bool skew_aware = false;
+  uint32_t min_per_layer = 0, max_per_layer = UINT32_MAX;
 };
 
 struct Rank {
@@ -138,7 +142,32 @@ inline ts_status finish(const ts_desc* d, const MoeTierConfig& c, const std::vec
   for (int i = 0; i < ts_desc_n_layers(d); ++i) units.push_back(uint32_t(ts_desc_layer_units(d, i)));
   auto fixed = c.fixed_ids;
   if (c.pin_planned) fixed.assign(hot.begin(), hot.begin() + c.pin_planned);
-  auto st = apportion(units, hot, c.weights, resident, pinned, tiers, fixed);
+  auto st = apportion(units, hot, c.skew_aware ? std::vector<uint32_t>{} : c.weights,
+                      resident, pinned, tiers, fixed);
+  if (st == TS_OK && c.skew_aware && (c.min_per_layer || c.max_per_layer != UINT32_MAX)) {
+    // Repartition only the selected prefix. Reserve each floor first, then
+    // fill in global rank order up to each ceiling. Never spill a hot key.
+    if (c.min_per_layer > c.max_per_layer) return TS_E_INVALID;
+    std::vector<uint32_t> layer, used(units.size());
+    for (uint32_t l = 0; l < units.size(); ++l) layer.insert(layer.end(), units[l], l);
+    for (auto& tier : tiers)
+      if (tier == TS_TIER_RESIDENT) tier = TS_TIER_PINNED;
+    for (auto k : fixed) {
+      if (++used[layer[k]] > c.max_per_layer) return TS_E_CAPACITY;
+      tiers[k] = TS_TIER_RESIDENT;
+    }
+    size_t left = resident - fixed.size();
+    for (auto limit : {c.min_per_layer, c.max_per_layer}) {
+      for (auto k : hot) {
+        if (!left) break;
+        if (tiers[k] != TS_TIER_PINNED || used[layer[k]] >= limit) continue;
+        ++used[layer[k]];
+        tiers[k] = TS_TIER_RESIDENT;
+        --left;
+      }
+    }
+    if (left || *std::min_element(used.begin(), used.end()) < c.min_per_layer) return TS_E_CAPACITY;
+  }
   if (st != TS_OK) return st;
   st = ts_plan_from_tiers(d, &b, tiers.data(), tiers.size(), result);
   if (st == TS_OK && !fixed.empty()) set_fixed(*result, std::move(fixed));
