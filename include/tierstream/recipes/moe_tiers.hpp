@@ -69,7 +69,7 @@ inline ts_status apportion(const std::vector<uint32_t>& units, const std::vector
   for (auto k : hot) {
     if (k >= hot.size() || seen[k]++) return TS_E_INVALID;
     if (tiers[k] == TS_TIER_RESIDENT) continue;
-    const auto l = weights.empty() ? 0 : std::upper_bound(ends.begin(), ends.end(), k) - ends.begin();
+    const size_t l = weights.empty() ? 0u : static_cast<size_t>(std::upper_bound(ends.begin(), ends.end(), k) - ends.begin());
     ranked[l].push_back(k);
   }
   std::vector<size_t> used(groups);
