@@ -396,7 +396,8 @@ class DgCore {
   // 1 = the plan's file tier): the non-device keys take home_blocks blocks, plan-pinned keys first, each group in the
   // order of `residents` (the priority list, which names every key), the rest stay file-homed; block numbers follow key
   // order as in the two-tier rule, and the pinned units' recency order is the priority order.
-  void place(const std::vector<uint32_t>& residents, const std::vector<uint8_t>* disk = nullptr);
+  void place(const std::vector<uint32_t>& residents, const std::vector<uint8_t>* disk = nullptr,
+             const std::vector<uint32_t>& fixed = {});
   void capture_bind(ss_dg_capture_sink* s) { capture_ = s; }
   ss_dg_capture_sink* capture_sink() const { return capture_; }
   uint32_t keys() const { return keys_; }
@@ -914,6 +915,8 @@ class DgCore {
   std::vector<uint32_t> pred_;     // the deduplicated valid prediction for gated layer pred_layer_
   uint32_t pred_layer_ = kNone;
   uint32_t lm_g_ = kNone, lm_part_ = kNone;  // layer token: its gated layer and the part being served
+  std::vector<uint8_t> fixed_;
+  bool fixed(uint32_t k) const { return !fixed_.empty() && fixed_[k]; }
   std::vector<uint8_t> lm_kept_;  // layer token: per key, kept by a layer (never a mid-token victim); empty = none
   std::vector<uint8_t> layer_missed_;  // per gated layer, this token
   std::vector<uint8_t> run_;           // per gated layer: exported this token (begin_token)

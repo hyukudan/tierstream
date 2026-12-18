@@ -39,6 +39,7 @@ struct DgLayout {
   bool disk_tier = false, disk_prefetch = false;
   std::vector<uint8_t> disk;
   uint32_t persistent_slots = 0, slots = 0, guard_slot = 0, blocks = 0;
+  std::vector<uint32_t> fixed_keys;
   std::vector<uint32_t> residents;  // keys of the tier-R units, in key order
   uint64_t need = 0, billed = 0;    // device bytes: the arena + tables + controls, and what the plan billed for them
   uint64_t mapped_bytes = 0;        // the mapped control area

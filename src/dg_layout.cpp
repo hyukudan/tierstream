@@ -218,7 +218,8 @@ DgLayout dg_layout(const Desc& d, const Plan& p, const ss_options& o) {
     refuse(SS_E_INVALID, "policy must be LRU or SCORED or SCORED_AUTO");
   if ((o.dg_score_profile_len || o.dg_score_profile) && o.policy != SS_POLICY_SCORED && o.policy != SS_POLICY_SCORED_AUTO)
     refuse(SS_E_INVALID, "dg_score_profile needs policy SCORED");
-  if (o.pin_planned) refuse(SS_E_INVALID, "needs pin_planned = 0 (planned residents are a warm start)");
+  if (o.pin_planned && p.fixed_keys.empty())
+    refuse(SS_E_INVALID, "needs pin_planned = 0 unless the plan specifies fixed residents");
   if (!o.fill_residents) refuse(SS_E_INVALID, "needs fill_residents = 1 (a resident's slot is its only copy)");
   if (o.readahead_units) refuse(SS_E_INVALID, "readahead_units must be 0 (no gated unit is read from its file)");
   if (o.spec_persistent) refuse(SS_E_INVALID, "spec_persistent is refused (prediction is the service's)");
@@ -320,6 +321,11 @@ DgLayout dg_layout(const Desc& d, const Plan& p, const ss_options& o) {
   }
   x.keys = uint32_t(keys);
   x.R = uint32_t(x.residents.size());
+  for (auto k : p.fixed_keys) {
+    require(keys == p.tier.size() && std::binary_search(x.residents.begin(), x.residents.end(), k),
+            SS_E_INVALID, "device-gated: fixed keys must be gated residents");
+    x.fixed_keys.push_back(k);
+  }
   x.disk_tier = o.dg_disk_tier != 0;
   x.disk_prefetch = o.dg_disk_prefetch != 0;
   if (o.dg_spare_slots) {  // one global count, as the engine caches (the plan bills per layer)

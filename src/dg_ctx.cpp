@@ -2176,7 +2176,7 @@ class DeviceDgCtx final : public DgCtx {
     o_.dg_seed_n = 0;
     order.insert(order.end(), x_.residents.begin(), x_.residents.end());
     for (uint32_t k = 0; k < x_.keys; ++k) order.push_back(k);
-    core_->place(order, x_.disk_tier ? &x_.disk : nullptr);
+    core_->place(order, x_.disk_tier ? &x_.disk : nullptr, x_.fixed_keys);
     if (o_.dg_prior_len) {  // winpf: validated and copied now, before the service starts (ss.h: Window prefetch)
       require(o_.dg_prior != nullptr, SS_E_INVALID, "device-gated: dg_prior_len > 0 with a null dg_prior");
       core_->set_prior(parse_hint_prior(o_.dg_prior, o_.dg_prior_len, d_, x_.gated));

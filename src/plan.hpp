@@ -39,6 +39,7 @@ std::vector<SpareClass> spare_classes(const Desc& d, const ss_budget& b, uint64_
 uint64_t spare_bytes(const std::vector<SpareClass>& s);
 
 struct Plan {
+  std::vector<uint32_t> fixed_keys;  // permanent DG residents, flat descriptor keys
   std::vector<uint8_t> tier;  // per global unit: ss_tier
   ss_budget budget{};         // the budget the plan was made with (ss_open checks it)
   uint64_t cap = 0, margin = 0, fixed = 0, dynamic = 0, ring = 0, resident = 0, pinned = 0, disk = 0, peak = 0;

@@ -839,7 +839,7 @@ bool DgCore::evict_other_layer(uint32_t g, uint32_t candidate) {
   for (uint32_t k = tail_; k != kNone; k = e_[k].prev) {
     const Entry& x = e_[k];
     if (x.home != Home::Device || x.wb_pending || gated_of(k) == g) continue;
-    if (!lm_kept_.empty() && lm_kept_[k] && mut_ != kIgnoreKeep) continue;  // kept: never a victim (the boundary's rule)
+    if (fixed(k) || (!lm_kept_.empty() && lm_kept_[k] && mut_ != kIgnoreKeep)) continue;  // kept: never a victim (the boundary's rule)
     if (v == kNone || frequency(k) < frequency(v)) v = k;
     if (!hotpin() || !frequency(v)) break;
   }
@@ -925,12 +925,24 @@ DgCore::~DgCore() {
   for (void* ev : all_events_) t_->event_destroy(ev);
 }
 
-void DgCore::place(const std::vector<uint32_t>& residents, const std::vector<uint8_t>* disk) {
+void DgCore::place(const std::vector<uint32_t>& residents, const std::vector<uint8_t>* disk,
+                   const std::vector<uint32_t>& permanent) {
   drain_pending();  // drain point: the open placement
   // homes: the residents (by priority, then nothing else) on the device, every other key in a block
   const uint32_t dev_max = c_.persistent_slots - c_.spare_target;
   std::vector<uint8_t> placed(keys_, 0);
   std::vector<uint32_t> order;
+  fixed_.clear();
+  if (!permanent.empty()) {
+    require(permanent.size() <= dev_max, SS_E_CAPACITY, "device-gated: too many fixed residents");
+    fixed_.assign(keys_, 0);
+    for (auto k : permanent) {
+      require(k < keys_ && !fixed_[k], SS_E_INVALID, "device-gated: invalid fixed key");
+      fixed_[k] = 1;
+      order.push_back(k);
+      placed[k] = 1;
+    }
+  }
   for (uint32_t k : residents) {
     require(k < keys_, SS_E_INVALID, "device-gated: resident key out of range");
     if (!placed[k] && order.size() < dev_max) {
@@ -1962,7 +1974,7 @@ void DgCore::end_token(const std::vector<uint32_t>& keep, uint32_t rows) {
     for (uint32_t k : keep)
       if (k < keys_) keep_mask[k] = 1;
   }
-  auto kept = [&](uint32_t k) { return !keep_mask.empty() && keep_mask[k] && mut_ != kIgnoreKeep; };
+  auto kept = [&](uint32_t k) { return fixed(k) || (!keep_mask.empty() && keep_mask[k] && mut_ != kIgnoreKeep); };
   // Reject marginal promotions while their original block or file is
   // still valid. Each rejected demand returns one spare without D2H.
   // Rank globally so multiple candidates cannot claim the same victim.
@@ -2624,6 +2636,11 @@ DgCore::ResidentResult DgCore::make_resident(uint32_t g, const std::vector<uint3
     want[key(g, u)] = 1;
   }
   size_t n_other = 0;
+  for (uint32_t k = 0; k < fixed_.size(); ++k)
+    if (fixed_[k] && !want[k]) {
+      other[k] = 1;
+      ++n_other;
+    }
   for (uint32_t k : other_kept)  // (g's own current keep included: protected until the call succeeded)
     if (k < keys_ && !other[k] && !want[k]) {
       other[k] = 1;
@@ -2988,6 +3005,11 @@ DgRoundOut DgCore::round(const DgRoundIn& in, const std::vector<uint32_t>& kept_
   require(in.flags == 0, SS_E_INVALID, "ss_dg_round: unknown flags");
   std::vector<uint8_t> kept(keys_, 0);
   size_t n_kept = 0;
+  for (uint32_t k = 0; k < fixed_.size(); ++k)
+    if (fixed_[k]) {
+      kept[k] = 1;
+      ++n_kept;
+    }
   for (uint32_t k : kept_keys)
     if (k < keys_ && !kept[k]) {
       kept[k] = 1;
