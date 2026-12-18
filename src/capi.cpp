@@ -501,6 +501,7 @@ int ss_source_direct(const ss_ctx* c, int source) {
   return c->c->source_direct(source) ? 1 : 0;
 }
 
+extern "C++" {
 namespace {
 // The host-contract runtime of a context; a device-gated context refuses the call.
 ts::Ctx& host_ctx(const ss_ctx* c, const char* fn) {
@@ -517,6 +518,7 @@ void ctx_poison(ss_ctx* c) {
   else c->c->poison();
 }
 }  // namespace
+}  // extern "C++"
 
 // Context calls: a poisoned context refuses everything; an allocation failure or a non-library exception poisons it
 // (library errors - bad arguments, IO, hash, capacity - leave the context consistent and usable).
@@ -1000,6 +1002,10 @@ ss_status ss_dg_reset_open(ss_ctx* c) {
 ss_status ss_dg_keep(ss_ctx* c, int g, const int32_t* ids, int n) {
   return ctx_guard(c, [&] { dg_ctx(c, "ss_dg_keep").keep(g, ids, n); });
 }
+ss_status ts_dg_set_matrix_callback(ss_ctx* c, uint64_t bytes, ts_dg_matrix_callback callback, void* user) {
+  return ctx_guard(c, [&] { dg_ctx(c, "ts_dg_set_matrix_callback").set_matrix_callback(bytes, callback, user); });
+}
+
 ss_status ss_dg_prefetch_landings(ss_ctx* c, int g, const int32_t* ids, int n) {
   return ctx_guard(c, [&] { dg_ctx(c, "ss_dg_prefetch_landings").prefetch_landings(g, ids, n); });
 }

@@ -8,6 +8,7 @@
 #include <deque>
 #include <list>
 #include "tierstream/lease.hpp"
+#include "tierstream/dg_matrix.h"
 #include <exception>
 #include <functional>
 #include <memory>
@@ -135,6 +136,31 @@ void dg_read_unit(const Desc& d, const std::vector<std::unique_ptr<SourceFile>>&
 // aligned file offsets, the head and tail sectors of an unaligned part are bounced once each, as in one read. hash:
 // the xxh64 of the unit's bytes, fed chunk by chunk as each landed (the parts in order: the digest of dg_read_unit).
 // parallel batching of several parts on one session (dg_read_unit's preadv) is not used: a chunk is one part's.
+// One owner per submission. Steps are serialized, so done is the contiguous
+// prefix even when pieces within a step or different jobs finish in reverse.
+struct DgMatrixRead {
+  uint64_t generation, gate_up_bytes;
+  ts_dg_matrix_callback notify;
+  void* user;
+  ts_dg_fence prefix{}, full{};
+  unsigned mask = 0;
+
+  void publish(int layer, int unit, const char* data, uint64_t done, uint64_t left) {
+    if (!mask && done >= gate_up_bytes) {
+      mask = DG_READY_GATE_UP;
+      prefix = notify(user, layer, unit, generation, mask, data, gate_up_bytes);
+    }
+    if (mask == DG_READY_GATE_UP && !left) {
+      mask = DG_READY_FULL;
+      full = notify(user, layer, unit, generation, mask, data, done);
+    }
+  }
+  ~DgMatrixRead() {
+    if (prefix.wait) prefix.wait(prefix.data);
+    if (full.wait) full.wait(full.data);
+  }
+};
+
 struct DgUnitChunks {
   int layer = 0, unit = 0;
   char* dst = nullptr;
@@ -144,6 +170,8 @@ struct DgUnitChunks {
   size_t part = 0;
   uint64_t at = 0, done = 0;
   Xxh64 digest;
+  std::unique_ptr<DgMatrixRead> matrix;
+  const uint64_t* expected_hash = nullptr;
 };
 // Reads c's next chunk (with `bounce`, the caller's own); returns the unit's bytes still to read (0: complete, its
 // digest in *digest when c.hash, else the empty digest). Throws as dg_read_unit (the progress is then undefined).
@@ -229,13 +257,15 @@ class DgReadPool {
   // How a landing read ended: aborted (abort() stopped it before its end: its bytes are partial, aborted_bytes not
   // read); the times it yielded its worker to a demand read.
   struct End {
+    uint64_t predicted = 0, inherited = 0, demanded = 0;
     uint64_t aborted_bytes = 0;
     uint32_t yields = 0;
     bool aborted = false;
   };
   // (`end` is filled before an error is rethrown; an aborted read waited for without `end` throws SS_E_IO: its bytes
   // are partial)
-  uint64_t wait(void* handle, End* end = nullptr);
+  // A maintenance drain waits without reclassifying speculative traffic.
+  uint64_t wait(void* handle, End* end = nullptr, bool demand = true);
   void promote(void* handle);
   bool done(void* handle);  // finished (wait would not block)
   // A landing read in the landing queue (never started, or yielded part-way) is removed: true, and the handle is gone
@@ -255,7 +285,7 @@ class DgReadPool {
   Counts counts();
   bool can_land() {
     std::lock_guard<std::mutex> lk(mu_);
-    if (isolated_) return queue_.size() <= 4 && landing_.size() + landing_running_ < landing_cap_;
+    if (isolated_) return queue_.empty() && landing_.size() + landing_running_ < landing_cap_;
     // No backlog, and leave capacity for another demand even at adaptive depth.
     return queue_.empty() && landing_.empty() && running_ + 1 < limit_ &&
            (reserve_ ? landing_running_ : running_) < landing_cap_;
@@ -281,8 +311,8 @@ class DgReadPool {
     std::function<void(uint32_t)> read;
     std::function<uint64_t(uint32_t)> step;  // chunked (read empty)
     std::exception_ptr error;
+    uint64_t predicted = 0, inherited = 0, demanded = 0;
     uint64_t ns = 0, left = 0;  // left: a chunked read's bytes still to read
-    uint64_t bytes = 0;         // dg_disk_queue_adapt: the read's bytes (given at submit)
     uint32_t yields = 0;
     // landing: in the landing queue or running as a landing read (a wait made it a demand: false)
     bool done = false, landing = false, started = false, stop = false, aborted = false;
@@ -295,7 +325,7 @@ class DgReadPool {
   bool landing_ready() const {
     if (isolated_ && !landing_.empty() && landing_.front()->lease.traffic == ReadClass::Background)
       return queue_.empty() && running_ == landing_running_ && running_ < 2 && !running_hints_;
-    if (isolated_) return !landing_.empty() && queue_.size() <= 4 && landing_running_ < landing_cap_;
+    if (isolated_) return !landing_.empty() && queue_.empty() && landing_running_ < landing_cap_;
     if (!queue_.empty() || landing_.empty()) return false;
     if (!reserve_) return running_ < landing_cap_;
     if (threads_n_ <= 1) return running_ == 0;
@@ -307,7 +337,14 @@ class DgReadPool {
   uint32_t isolated_ = 0, running_hints_ = 0;
   bool stop_ = false, reserve_ = true;
   // dg_disk_queue_adapt: demand reads run only while fewer than limit_ run; the busy period being measured
-  bool demand_ready() const { return !queue_.empty() && (isolated_ || running_ < limit_); }
+  bool demand_ready() const {
+    if (queue_.empty()) return false;
+    // Whole-file hints share demand workers. Reserve a worker at dispatch,
+    // keeping admission and placement independent of the configured depth.
+    if (queue_.front()->lease.traffic != ReadClass::Demand && threads_n_ > 1 &&
+        running_ - landing_running_ >= threads_n_ - 1) return false;
+    return isolated_ || running_ < limit_;
+  }
   std::unique_ptr<DgDepthCtl> ctl_;
   uint32_t limit_ = 1;
   bool busy_ = false;

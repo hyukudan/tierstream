@@ -120,6 +120,10 @@ class DgTransport {
   // behind every demand read the transport has not started yet. Ended and queried as read_unit_begin's handles (an
   // end of one still queued starts it first). Default: read_unit_begin.
   virtual bool disk_idle() { return true; }
+  virtual uint64_t finish_slot_read(void* handle, uint64_t* demanded) {
+    (void)demanded;
+    return read_unit_end(handle);
+  }
   virtual void promote_read(void*) {}
   virtual void* read_landing_begin(uint32_t key, int32_t block) { return read_unit_begin(key, block); }
   // A landing read that is not running (never started, still queued behind the cap; or a chunked one that yielded its
@@ -134,6 +138,7 @@ class DgTransport {
   // How it ended: aborted = read_landing_abort stopped it before its end (its block holds partial bytes: never copied),
   // aborted_bytes = the bytes not read; yields = the times it gave its reader to a demand read.
   struct LandingEnd {
+    uint64_t predicted = 0, inherited = 0, demanded = 0;
     uint64_t aborted_bytes = 0;
     uint32_t yields = 0;
     bool aborted = false;
@@ -315,6 +320,9 @@ struct DgStats {
   // with no free landing block; bytes landed (completed landing reads; not in disk_read_bytes); landing reads that
   // failed (the unit stays in its file, a later demand reads it)
   uint64_t landing_issued = 0, landing_promoted = 0, landing_late = 0, landing_wait_ns = 0, landing_expired = 0;
+  // Completed payload, classified at fragment dispatch. Inherited is a
+  // subset of prediction bytes, never additional traffic.
+  uint64_t demand_bytes = 0, useful_pred_bytes = 0, wasted_pred_bytes = 0, partial_inherited_bytes = 0;
   uint64_t landing_dropped_full = 0, landing_read_bytes = 0, landing_failed = 0;
   // landing reads not running (never started, or yielded part-way), cancelled at a boundary, a drain, a reset,
   // destruction or (landing_ttl 0) their target layer (back to their file, no further read; the reads already running
@@ -717,6 +725,7 @@ class DgCore {
     uint32_t hprev = kNone, hnext = kNone;
     int32_t land = -1;          // Landing / Landed: its landing block (0 .. landing_blocks - 1)
     bool rolling = false;  // hold across multipart boundaries until the target layer
+    uint64_t prediction_bytes = 0;  // awaiting consumption or expiration
     uint32_t land_age = 0;      // Landed: boundaries passed since it landed
     uint64_t keep_drop = 0;     // dg_bank_keep: tokens + 1 when dropped to its file for a kept read (0 = not)
     bool keep_mid = false;      // dg_bank_keep 2: a kept read, homed at the middle of the pinned list at its release

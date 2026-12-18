@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "tierstream/dg_matrix.h"
 #include "desc.hpp"
 #include "dg_core.hpp"
 #include "dg_layout.hpp"
@@ -19,6 +20,10 @@ namespace ts {
 
 class DgCtx {
  public:
+  uint64_t gate_up_bytes = 0, matrix_generation = 0;
+  ts_dg_matrix_callback matrix_callback = nullptr;
+  void* matrix_user = nullptr;
+  virtual void set_matrix_callback(uint64_t, ts_dg_matrix_callback, void*) = 0;
   virtual ~DgCtx() = default;
   virtual const DgLayout& layout() const = 0;
   virtual bool poisoned() const = 0;

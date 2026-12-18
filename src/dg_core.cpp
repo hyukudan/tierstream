@@ -441,7 +441,10 @@ void DgCore::end_reads(const std::function<bool(const Pending&)>& pick) {
     const auto t0 = std::chrono::steady_clock::now();
     bool read_ok = true;
     try {
-      st_.disk_read_ns += t_->read_unit_end(p.handle);
+      uint64_t demanded = p.prefetch ? 0 : unit_bytes_;
+      st_.disk_read_ns += t_->finish_slot_read(p.handle, &demanded);
+      st_.demand_bytes += demanded;
+      e_[p.key].prediction_bytes = unit_bytes_ - demanded;
     } catch (...) {
       read_ok = false;
       if (!first) first = std::current_exception();
@@ -449,6 +452,8 @@ void DgCore::end_reads(const std::function<bool(const Pending&)>& pick) {
     st_.disk_wait_ns += uint64_t(
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
     if (!read_ok || device_failed) {
+      st_.wasted_pred_bytes += e_[p.key].prediction_bytes;
+      e_[p.key].prediction_bytes = 0;
       undo_pending(p);
       continue;
     }
@@ -547,6 +552,7 @@ bool DgCore::cancel_landing(size_t i) {
   const uint32_t k = landing_[i].key;
   erase_landing(i);
   unland(k);
+  if (end.aborted_bytes) st_.wasted_pred_bytes += unit_bytes_ - end.aborted_bytes;
   ++st_.landing_cancelled;
   st_.landing_yields += end.yields;
   st_.landing_aborted_bytes += end.aborted_bytes;
@@ -656,6 +662,7 @@ void DgCore::erase_landing(size_t i) {
 }
 
 void DgCore::join_landing(size_t i) {
+  t_->promote_read(landing_[i].handle);
   const bool late = !t_->read_unit_done(landing_[i].handle);  // (a completed one: landed, not late)
   const auto t0 = std::chrono::steady_clock::now();
   const bool ok = end_landing(i);  // (failed: the key is file-homed again and read below as any file miss)
@@ -680,11 +687,15 @@ bool DgCore::end_landing(size_t i) {
     ok = false;
   }
   st_.landing_yields += end.yields;
+  st_.partial_inherited_bytes += end.inherited;
+  st_.demand_bytes += end.demanded;
   if (!ok) {
+    st_.wasted_pred_bytes += end.predicted;
     ++st_.landing_failed;
     unland(r.key);
     return false;
   }
+  e_[r.key].prediction_bytes = unit_bytes_ - end.aborted_bytes - end.demanded;
   st_.landing_read_bytes += unit_bytes_ - end.aborted_bytes;
   st_.landing_aborted_bytes += end.aborted_bytes;
   if (r.doomed || end.aborted) {  // its layer passed undemanded: never promoted (partial if aborted), its block free
@@ -706,6 +717,8 @@ void DgCore::end_landings(const std::function<bool(uint32_t)>& pick) {
 void DgCore::unland(uint32_t k) {
   e_[k].rolling = false;
   Entry& x = e_[k];
+  st_.wasted_pred_bytes += x.prediction_bytes;
+  x.prediction_bytes = 0;
   free_lands_.push_back(x.land);
   land_owner_[size_t(x.land)] = kNone;
   x.land = -1;
@@ -1575,6 +1588,8 @@ bool DgCore::fetch_impl(uint32_t g, uint32_t unit, bool prefetch, bool budgeted)
     x.land = -1;
     x.land_age = 0;
     --on_land_;
+    st_.useful_pred_bytes += x.prediction_bytes;
+    x.prediction_bytes = 0;
     ++st_.landing_promoted;
   } else {
     copy_in(prefetch ? s : t_->demand_stream(), k, slot, x.block);
@@ -1676,6 +1691,8 @@ void DgCore::use(uint32_t g, uint32_t unit, bool was_miss) {
   x.demand_epoch = c_.scored ? epoch_ : st_.tokens + 1;  // a demand use (never a prefetch, a resurrection, a seed)
   if (x.via_prefetch && !x.used) {
     x.used = true;
+    st_.useful_pred_bytes += x.prediction_bytes;
+    x.prediction_bytes = 0;
     ++st_.prefetch_used;
     ++lc_[g].prefetch_used;
     if (x.pf_kind) ++(x.pf_kind == 1 ? st_.prior_used : st_.l1_used);
@@ -1729,6 +1746,18 @@ void DgCore::serve_demand(uint32_t g, const uint32_t* ids, uint32_t n, uint64_t 
   // flight is fetched after the layer's other misses (their reads begun first, overlapping the wait for it).
   late_.clear();
   uint64_t late_covered = 0;
+  // Promote the full demand set before any cover, stage drain or consumer
+  // fence can block the service thread. No cursor or destination changes.
+  if (!landing_.empty() || !pending_.empty()) {
+    for (uint32_t i = n; i-- > 0;) {
+      if (!(mask >> i & 1u)) continue;
+      const auto k = key(g, ids[i]);
+      const auto& x = e_[k];
+      if (x.home == Home::Landing) t_->promote_read(landing_[x.landing_index].handle);
+      if (x.home == Home::Coming && x.via_prefetch)
+        for (const auto& p : pending_) if (p.key == k) t_->promote_read(p.handle);
+    }
+  }
   poll_landings();  // (a completed landing read is landed: only a read still running is late)
   for (uint32_t i = 0; i < n; ++i) {
     if (!(mask >> i & 1u)) continue;
@@ -1743,8 +1772,6 @@ void DgCore::serve_demand(uint32_t g, const uint32_t* ids, uint32_t n, uint64_t 
     } else if (c_.landing_blocks && e_[key(g, ids[i])].home == Home::Landing) {
       if (std::find(late_.begin(), late_.end(), ids[i]) != late_.end()) ++late_covered;
       else {
-        const auto& x = e_[key(g, ids[i])];
-        t_->promote_read(landing_[x.landing_index].handle);
         late_.push_back(ids[i]);
       }
     } else {
@@ -2088,6 +2115,8 @@ void DgCore::end_token(const std::vector<uint32_t>& keep, uint32_t rows) {
           event_pool_.push_back(x.pf_done);
           x.pf_done = nullptr;
         }
+        st_.wasted_pred_bytes += x.prediction_bytes;
+        x.prediction_bytes = 0;
         x.via_prefetch = false;
         x.pf_kind = 0;
         x.pf_late = false;
@@ -2105,6 +2134,8 @@ void DgCore::end_token(const std::vector<uint32_t>& keep, uint32_t rows) {
   for (uint32_t k : coming_) {  // admitted: device homes now, their source blocks are free
     Entry& x = e_[k];
     if (x.home != Home::Coming) continue;
+    st_.wasted_pred_bytes += x.prediction_bytes;
+    x.prediction_bytes = 0;
     if (x.pf_kind == 2) {  // winpf: the (votes, rank) bucket's online precision
       double& n = bkt_n_[x.pf_bucket];
       double& h = bkt_hit_[x.pf_bucket];
@@ -2851,6 +2882,8 @@ DgCore::ResidentResult DgCore::make_resident(uint32_t g, const std::vector<uint3
     const uint32_t k = key(g, u);
     Entry& x = e_[k];
     if (x.home == Home::Coming) {  // a prior prefetch (its copy landed: kPf synced): admitted now, never reverted
+      st_.useful_pred_bytes += x.prediction_bytes;
+      x.prediction_bytes = 0;
       x.home = Home::Device;
       x.via_prefetch = false;
       x.pf_kind = 0;
@@ -2954,6 +2987,7 @@ DgCore::ResidentResult DgCore::make_resident(uint32_t g, const std::vector<uint3
     const auto ta = std::chrono::steady_clock::now();
     try {
       t_->read_unit_end(rd.handle);
+      st_.demand_bytes += unit_bytes_;
     } catch (...) {
       timed(ta);
       io_error = true;
@@ -3050,6 +3084,8 @@ DgCore::ResidentResult DgCore::make_resident(uint32_t g, const std::vector<uint3
         const int32_t l = x.land;
         transfer(k, slot, land_block(l));
         ++next;
+        st_.useful_pred_bytes += x.prediction_bytes;
+        x.prediction_bytes = 0;
         ++st_.landing_promoted;
         released_lands.push_back(l);
         land_owner_[size_t(l)] = kNone;
@@ -3106,6 +3142,7 @@ DgCore::ResidentResult DgCore::make_resident(uint32_t g, const std::vector<uint3
     for (const Read& rd : reads) {
       try {
         t_->read_unit_end(rd.handle);
+        st_.demand_bytes += unit_bytes_;
       } catch (...) {
       }
       free_slots_.push_back(rd.slot);

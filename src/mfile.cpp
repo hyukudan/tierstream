@@ -170,7 +170,7 @@ class Pool : public std::enable_shared_from_this<Pool> {
   bool ready(const Lane& lane) const {
     if (lane.jobs.empty()) return false;
     if (&lane == &bg_) return demand_.idle() && hint_.idle();
-    if (&lane == &hint_) return demand_.idle() || (!slow_ && demand_.jobs.size() <= 4);
+    if (&lane == &hint_) return demand_.idle() || (!slow_ && demand_.jobs.empty());
     return true;
   }
   void sample(Clock::duration d) {

@@ -8217,6 +8217,9 @@ TEST(dg_landing_layer_expiry_aborts_running_chunked_read) {
     CHECK(r.core->home(k(7)) == DgCore::Home::File);
     CHECK_EQ(s.landing_expired_layer, 1u);
     CHECK_EQ(s.landing_promoted, 1u);
+    CHECK_EQ(s.useful_pred_bytes, 8192u);
+    CHECK_EQ(s.wasted_pred_bytes, chunked ? 4096u : 8192u);
+    CHECK_EQ(s.demand_bytes, s.disk_read_bytes);
     CHECK_EQ(s.landing_read_bytes + s.landing_aborted_bytes, 2u * 8192u);
     CHECK_EQ(s.landing_aborted_bytes, chunked ? 4096u : 0u);
     CHECK_EQ(r.core->landing_free(), 2u);

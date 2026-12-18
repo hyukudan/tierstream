@@ -7,6 +7,8 @@
 // last reader under MRU evictions), and the ids check.
 //   ss-test-dg-cuda [--only NAME]
 #include <cuda_runtime.h>
+#include <atomic>
+#include "tierstream/dg_matrix.h"
 
 #include <algorithm>
 #include <chrono>
@@ -1726,7 +1728,7 @@ TEST(dg_cuda_reset_open) {
       o.dg_prior_len = prior.size();
     });
     if (!r.c) continue;
-    const size_t keys = size_t(r.m.G) * r.m.U;
+    const size_t keys = size_t(r.m.G) * size_t(r.m.U);
     std::vector<int32_t> open_table(keys), got(keys);
     CU(cudaMemcpy(open_table.data(), r.v.slot_of, keys * 4, cudaMemcpyDeviceToHost));
     CHECK_OK(ss_dg_reset_open(r.c));  // legal before token 1; no service handoff or sequence rewrite
@@ -1943,6 +1945,10 @@ TEST(dg_cuda_scored_profile) {
 //   ts-test-dg-cuda --only dg_cuda_make_resident_prefill
 //   ts-test-dg-cuda --only dg_cuda_make_resident_prefill_production
 void make_resident_prefill(const char* tag, bool production, bool landings = false) {
+  struct MatrixChecks {
+    std::atomic<unsigned> prefixes{0}, full{0}, released{0}, invalid{0};
+    uint64_t prefix = 0, bytes = 0;
+  } checks;
   Rig r(tag, 64, 16, 8, 10000, true,
         [&](ss_options& o) {
           if (production) sstest::dg_production_options(o);
@@ -1984,6 +1990,19 @@ void make_resident_prefill(const char* tag, bool production, bool landings = fal
   for (int i = 0; i < U; ++i) ids[size_t(i)] = i;
   int wrong = 0;
   Tally decode;
+  if (landings) {
+    checks.prefix = r.m.gate + r.m.up;
+    checks.bytes = r.m.unit();
+    auto notify = [](void* data, int, int, uint64_t gen, unsigned mask, const void* ptr, uint64_t n) {
+      auto& c = *static_cast<MatrixChecks*>(data);
+      if (mask == DG_READY_GATE_UP) ++c.prefixes;
+      else if (mask == DG_READY_FULL) ++c.full;
+      else ++c.invalid;
+      if (!gen || !ptr || n != (mask == DG_READY_FULL ? c.bytes : c.prefix)) ++c.invalid;
+      return ts_dg_fence{[](void* arg) { ++static_cast<MatrixChecks*>(arg)->released; }, data};
+    };
+    CHECK_OK(ts_dg_set_matrix_callback(r.c, checks.prefix, notify, &checks));
+  }
   for (int t = 0; t < 4; ++t) decode.add(r.token(false, false));
   for (int g = 0; g < G; ++g) {
     if (landings) CHECK_OK(ss_dg_prefetch_landings(r.c, g, ids.data(), U));
@@ -1998,6 +2017,11 @@ void make_resident_prefill(const char* tag, bool production, bool landings = fal
   if (landings) {
     CHECK(x.landing_issued > 0);
     CHECK(x.landing_read_bytes > 0);
+    CHECK(checks.full.load() > 0);
+    CHECK(checks.prefixes.load() >= checks.full.load());
+    CHECK_EQ(checks.invalid.load(), 0u);
+    CHECK_EQ(checks.released.load(), checks.prefixes.load() + checks.full.load());
+    CHECK_OK(ts_dg_set_matrix_callback(r.c, 0, nullptr, nullptr));
   }
   CHECK(x.resident_units > 0);
   CHECK_EQ(x.resident_bytes, x.resident_units * r.m.unit());

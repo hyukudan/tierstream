@@ -353,6 +353,13 @@ class DeviceTransport final : public DgTransport {
                                 unit_bytes);
   }
   uint64_t read_unit_end(void* handle) override { return pool ? pool->wait(handle) : 0; }
+  uint64_t finish_slot_read(void* handle, uint64_t* demanded) override {
+    if (!pool) return 0;
+    DgReadPool::End end;
+    const auto ns = pool->wait(handle, &end, false);
+    *demanded = end.demanded;
+    return ns;
+  }
   bool read_unit_done(void* handle) override { return !pool || pool->done(handle); }
   // landings: the same read on the pool's landing queue (behind every demand read not started yet), in chunks that
   // yield to demand reads (landing_steps) or whole
@@ -367,7 +374,7 @@ class DeviceTransport final : public DgTransport {
       auto step = landing_steps(key, dst, &bytes);
       return pool->submit_steps(std::move(step), bytes, true);
     }
-    return pool->submit_indexed([this, key, dst](uint32_t worker) { pool_reader(worker + 1, key, dst); }, true);
+    return pool->submit_indexed([this, key, dst](uint32_t worker) { pool_reader(worker + 1, key, dst); }, true, unit_bytes);
   }
   void promote_read(void* handle) override { if (pool) pool->promote(handle); }
   bool read_unit_cancel(void* handle) noexcept override { return pool && pool->cancel(handle); }
@@ -376,12 +383,15 @@ class DeviceTransport final : public DgTransport {
     if (!pool) return 0;
     DgReadPool::End e;
     auto copy = [&] {
+      end->predicted = e.predicted;
+      end->inherited = e.inherited;
+      end->demanded = e.demanded;
       end->aborted_bytes = e.aborted_bytes;
       end->yields = e.yields;
       end->aborted = e.aborted;
     };
     try {
-      const uint64_t ns = pool->wait(handle, &e);
+      const uint64_t ns = pool->wait(handle, &e, false);
       copy();
       return ns;
     } catch (...) {  // (a failed landing read still reports its yields)
@@ -843,6 +853,36 @@ class DeviceDgCtx final : public DgCtx {
     core_->set_range_uploads(steps_.any_held());
   }
 
+  void set_matrix_callback(uint64_t bytes, ts_dg_matrix_callback callback, void* user) override {
+    require(!in_token_ && (!callback || (x_.L && x_.landing_chunk && transport_->pool &&
+            bytes && bytes < x_.unit_bytes)), SS_E_INVALID, "matrix readiness needs chunked landings and a valid prefix");
+    require(!device_busy_ && dg_load_acquire(m_.done) == seq_ && dg_load_acquire(m_.began) == seq_,
+            SS_E_INVALID, "matrix readiness requires an idle context");
+    const auto state = svc_->wait_terminal(seq_, std::chrono::milliseconds(0));
+    require(seq_ ? state == DgService::kServed : state == DgService::kIdle, SS_E_INVALID,
+            "matrix readiness requires terminal ownership");
+    // A cut inside a part must not duplicate a direct sector or split
+    // a stripe that must be verified as one piece.
+    if (callback) for (int layer : x_.gated) {
+      const auto& l = d_.layers[size_t(layer)];
+      uint64_t cut = bytes;
+      for (const auto& p : l.parts) {
+        if (cut == p.bytes) break;
+        if (cut < p.bytes) {
+          const auto& f = *files_[size_t(p.source)];
+          const auto al = f.alignment(d_.sources[size_t(p.source)].align);
+          require(!f.verify_grid() && (!f.direct() || ((p.offset + cut) % al == 0 &&
+                  (l.n_units == 1 || p.stride % al == 0))), SS_E_INVALID,
+                  "matrix prefix must respect direct I/O and verified part boundaries");
+          break;
+        }
+        cut -= p.bytes;
+      }
+    }
+    gate_up_bytes = bytes;
+    matrix_callback = callback;
+    matrix_user = user;
+  }
   void prefetch_landings(int g, const int32_t* ids, int n) override {
     require(!in_token_, SS_E_INVALID, "ss_dg_prefetch_landings: between tokens only");
     require(!poisoned_, SS_E_BACKEND, "ss_dg_prefetch_landings: poisoned context");
@@ -1497,6 +1537,10 @@ class DeviceDgCtx final : public DgCtx {
     d.landing_wait_ns = a.landing_wait_ns - b.landing_wait_ns;
     d.landing_expired = a.landing_expired - b.landing_expired;
     d.landing_dropped_full = a.landing_dropped_full - b.landing_dropped_full;
+    d.demand_bytes = a.demand_bytes - b.demand_bytes;
+    d.useful_pred_bytes = a.useful_pred_bytes - b.useful_pred_bytes;
+    d.wasted_pred_bytes = a.wasted_pred_bytes - b.wasted_pred_bytes;
+    d.partial_inherited_bytes = a.partial_inherited_bytes - b.partial_inherited_bytes;
     d.landing_read_bytes = a.landing_read_bytes - b.landing_read_bytes;
     d.landing_failed = a.landing_failed - b.landing_failed;
     d.landing_cancelled = a.landing_cancelled - b.landing_cancelled;
@@ -1644,6 +1688,10 @@ class DeviceDgCtx final : public DgCtx {
         {"landing_wait_ns", s.landing_wait_ns},
         {"landing_expired", s.landing_expired},
         {"landing_dropped_full", s.landing_dropped_full},
+        {"demand_bytes", s.demand_bytes},
+        {"useful_pred_bytes", s.useful_pred_bytes},
+        {"wasted_pred_bytes", s.wasted_pred_bytes},
+        {"partial_inherited_bytes", s.partial_inherited_bytes},
         {"landing_read_bytes", s.landing_read_bytes},
         {"landing_failed", s.landing_failed},
         {"landing_cancelled", s.landing_cancelled},
@@ -1815,11 +1863,8 @@ class DeviceDgCtx final : public DgCtx {
   uint64_t read_chunk(DgUnitChunks& c, uint32_t reader) {
     DgBounce& b = *bounces_[reader];
     uint64_t digest = 0;
-    const uint64_t left = dg_read_unit_chunk(d_, files_, c, b.p, b.bytes, &digest, nullptr, x_.unit_subread);
-    if (!left && c.hash && digest != d_.layers[size_t(c.layer)].hash[size_t(c.unit)])
-      fail(SS_E_HASH, "unit (" + std::to_string(c.layer) + ", " + std::to_string(c.unit) +
-                          ") bytes differ from the descriptor hash");
-    return left;
+    if (c.hash) c.expected_hash = &d_.layers[size_t(c.layer)].hash[size_t(c.unit)];
+    return dg_read_unit_chunk(d_, files_, c, b.p, b.bytes, &digest, nullptr, x_.unit_subread);
   }
 
   void read_checked(int layer, int unit, void* dst, DgLoadStats* stats = nullptr, uint32_t reader = 0, char* const* parts = nullptr) {
@@ -2188,6 +2233,10 @@ class DeviceDgCtx final : public DgCtx {
           c->unit = int(key - x_.unit_base[g]);
           c->dst = dst;
           c->chunk = x_.landing_chunk;
+          if (matrix_callback) {
+            require(matrix_generation != UINT64_MAX, SS_E_BACKEND, "matrix generation exhausted");
+            c->matrix.reset(new DgMatrixRead{++matrix_generation, gate_up_bytes, matrix_callback, matrix_user});
+          }
           const Layer& l = d_.layers[size_t(c->layer)];
           c->hash = o_.verify_hash && !l.hash.empty();
           *bytes = 0;

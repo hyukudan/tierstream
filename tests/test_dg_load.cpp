@@ -1023,6 +1023,9 @@ TEST(dg_read_pool_wait_completes_partway_landing) {
     c->hash = true;
     uint64_t digest = 0;
     std::atomic<int> steps{0};
+    ts::DgLoadStats promoted, baseline;
+    ss::dg_read_unit(cf.d, files, 0, u, dst.p, bounces[0]->p, bounces[0]->bytes, false, nullptr, &baseline);
+    std::memset(dst.p, 0x5a, size_t(cf.unit));
     void* d3 = nullptr;
     std::atomic<bool> submitted3{false};
     void* l = pool.submit_steps(
@@ -1030,7 +1033,7 @@ TEST(dg_read_pool_wait_completes_partway_landing) {
           const int s = ++steps;
           if (s == 1) gl.wait();
           const uint64_t left =
-              ss::dg_read_unit_chunk(cf.d, files, *c, bounces[worker]->p, bounces[worker]->bytes, &digest);
+              ss::dg_read_unit_chunk(cf.d, files, *c, bounces[worker]->p, bounces[worker]->bytes, &digest, &promoted);
           if (s == 3) {  // a demand now: one queued meanwhile waits for its end
             d3 = pool.submit([&] { rec(3); });
             submitted3 = true;
@@ -1049,6 +1052,7 @@ TEST(dg_read_pool_wait_completes_partway_landing) {
     spin_until([&] { return d1_running.load(); });  // both workers blocked, the landing parked part-way
     CHECK(!pool.done(l));
     CHECK(c->done > 0 && c->done < cf.unit);
+    const auto inherited = c->done;
     void* d2 = pool.submit([&] { rec(2); });
     ts::DgReadPool::End e;
     std::thread waiter([&] { pool.wait(l, &e); });  // to the demand queue, behind d2
@@ -1063,6 +1067,10 @@ TEST(dg_read_pool_wait_completes_partway_landing) {
     g1.release();
     pool.wait(d1);
     CHECK(order == (std::vector<int>{0, 2, 9, 3, 1}));
+    CHECK_EQ(e.inherited, inherited);
+    CHECK_EQ(e.predicted, inherited);
+    CHECK_EQ(e.demanded, cf.unit - inherited);
+    CHECK_EQ(promoted.read_bytes, baseline.read_bytes);
     CHECK_EQ(e.yields, 1u);
     CHECK(!e.aborted);
     CHECK(std::memcmp(dst.p, cf.expected[size_t(u)].data(), size_t(cf.unit)) == 0);
@@ -1585,4 +1593,138 @@ TEST(dg_pf_legacy_env) {
     CHECK_EQ(int(e.status()), int(SS_E_INVALID));
   }
   set(nullptr);
+}
+
+TEST(dg_matrix_prefix_generation_and_fences) {
+  ChunkFile cf("ts-matrix-prefix");
+  auto files = cf.open(false);
+  ts::DgBounce bounce(1u << 20, 4096);
+  std::vector<char> slot(size_t(cf.unit)), other(size_t(cf.unit));
+  struct Events {
+    std::vector<uint64_t> generations;
+    std::vector<unsigned> masks;
+    unsigned releases = 0;
+  } events;
+  auto callback = [](void* data, int, int, uint64_t generation, unsigned mask, const void*, uint64_t) {
+    auto& e = *static_cast<Events*>(data);
+    e.generations.push_back(generation);
+    e.masks.push_back(mask);
+    return ts_dg_fence{[](void* arg) { ++static_cast<Events*>(arg)->releases; }, data};
+  };
+  auto start = [&](uint64_t generation, int unit, char* dst) {
+    auto c = std::make_unique<ts::DgUnitChunks>();
+    c->unit = unit;
+    c->dst = dst;
+    c->chunk = 4096;
+    c->hash = true;
+    c->expected_hash = &cf.digests[size_t(unit)];
+    c->matrix.reset(new ts::DgMatrixRead{generation, cf.pb[0] + cf.pb[1], callback, &events});
+    return c;
+  };
+  auto step = [&](ts::DgUnitChunks& c) {
+    return ts::dg_read_unit_chunk(cf.d, files, c, bounce.p, bounce.bytes, nullptr);
+  };
+  auto a = start(1, 0, slot.data());
+  while (a->part < 2) {
+    CHECK(events.masks.empty());
+    step(*a);
+  }
+  CHECK_EQ(a->done, cf.pb[0] + cf.pb[1]);
+  CHECK_EQ(events.masks.size(), size_t(1));
+  CHECK_EQ(events.masks.front(), unsigned(DG_READY_GATE_UP));
+  CHECK(std::memcmp(slot.data(), cf.expected[0].data(), size_t(a->done)) == 0);
+  CHECK_EQ(slot[size_t(a->done)], char(0));
+  auto b = start(2, 1, other.data());
+  while (step(*b)) {}
+  while (step(*a)) {}
+  CHECK_EQ(events.releases, 0u);
+  a.reset();
+  CHECK_EQ(events.releases, 2u);
+  auto reused = start(3, 2, slot.data());
+  CHECK_EQ(reused->matrix->mask, 0u);
+  const uint64_t bad = ~cf.digests[2];
+  reused->expected_hash = &bad;
+  try {
+    while (step(*reused)) {}
+    CHECK(false);
+  } catch (const ts::Error& e) {
+    CHECK(e.status() == SS_E_HASH);
+  }
+  CHECK(events.generations == (std::vector<uint64_t>{1, 2, 2, 1, 3}));
+  CHECK(events.masks == (std::vector<unsigned>{1, 1, 3, 3, 1}));
+  reused.reset();
+  b.reset();
+  CHECK_EQ(events.releases, 5u);
+}
+
+TEST(dg_isolated_fragment_priority_and_accounting) {
+  for (auto traffic : {ts::ReadClass::Hint, ts::ReadClass::Background}) {
+    ts::DgReadPool pool(1, 2, true, 1);
+    Gate reader;
+    std::atomic<unsigned> calls{0};
+    std::atomic<bool> busy{false}, unrelated{false};
+    void* job;
+    {
+      ts::ReadScope advice({traffic});
+      job = pool.submit_steps([&](uint32_t) -> uint64_t {
+        const auto n = ++calls;
+        if (n == 2) reader.wait();
+        if (n > 2 && ts::current_read.traffic != ts::ReadClass::Demand) unrelated = true;
+        return (4u - n) * 4096u;
+      }, 16384);
+    }
+    spin_until([&] { return calls.load() == 2; });
+    Gate hold;
+    busy = false;
+    auto first = pool.submit([&] { busy = true; hold.wait(); });
+    spin_until([&] { return busy.load(); });
+    auto second = pool.submit([] {});
+    auto wrong = pool.submit_indexed([&](uint32_t) { unrelated = true; }, true);
+    CHECK(!pool.can_land());
+    reader.release();
+    spin_until([&] { return pool.counts().landing_queued == 2; });
+    CHECK_EQ(calls.load(), 2u);
+    pool.promote(job);
+    CHECK(pool.cancel(wrong));
+    hold.release();
+    ts::DgReadPool::End end;
+    pool.wait(job, &end);
+    pool.wait(first);
+    pool.wait(second);
+    CHECK_EQ(calls.load(), 4u);
+    CHECK_EQ(end.inherited, 8192u);
+    CHECK_EQ(end.predicted, 8192u);
+    CHECK_EQ(end.demanded, 8192u);
+    CHECK(!unrelated.load());
+  }
+}
+
+TEST(dg_running_promotion_keeps_cursor) {
+  for (auto traffic : {ts::ReadClass::Hint, ts::ReadClass::Background}) {
+    ts::DgReadPool pool(2, 1, true, 1);
+    Gate mid;
+    std::atomic<unsigned> calls{0};
+    std::vector<ts::ReadClass> classes;
+    void* job;
+    {
+      ts::ReadScope advice({traffic});
+      job = pool.submit_steps([&](uint32_t) -> uint64_t {
+        classes.push_back(ts::current_read.traffic);
+        const auto n = ++calls;
+        if (n == 2) mid.wait();
+        return (4u - n) * 4096u;
+      }, 16384);
+    }
+    spin_until([&] { return calls.load() == 2; });
+    pool.promote(job);
+    pool.abort(job);  // late cancellation cannot discard demand
+    mid.release();
+    ts::DgReadPool::End end;
+    pool.wait(job, &end);
+    CHECK(classes == (std::vector<ts::ReadClass>{traffic, traffic, ts::ReadClass::Demand, ts::ReadClass::Demand}));
+    CHECK_EQ(end.inherited, 4096u);
+    CHECK_EQ(end.predicted, 8192u);
+    CHECK_EQ(end.demanded, 8192u);
+    CHECK(!end.aborted);
+  }
 }
