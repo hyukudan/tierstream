@@ -6903,6 +6903,74 @@ std::vector<uint64_t> landing_counts(const ts::DgStats& s) {
 
 }  // namespace
 
+TEST(dg_prefetch_landings_join_only_requested) {
+  const auto disk = land_disk();
+  ResRig r({24, 24, 24}, 24, 8, 8, false, &disk, 4, 3, 0u, land_tweak(3));
+  r.t->set_async_reads(true, 7);
+  r.t->queue_reads({28, 48});
+  const auto table = r.core->table();
+  const int32_t ids[] = {0, 4, 4, 5};
+  r.core->prefetch_landings(0, ids, 4);  // resident
+  r.core->prefetch_landings(1, ids, 4);  // pinned, queued twice, completed
+  r.core->prefetch_landings(1, ids, 4);
+  r.core->prefetch_landings(2, ids, 1);
+  CHECK_EQ(r.t->reads_in_flight(), 3u);
+  CHECK_EQ(r.core->stats().landing_issued, 3u);
+  CHECK(r.core->table() == table);
+  r.core->check();
+  r.core->make_resident(1, {4, 5}, {});
+  CHECK_EQ(r.t->reads_in_flight(), 1u);
+  CHECK(r.t->cancelled().empty());
+  CHECK_EQ(r.core->stats().mkres_file_reads, 0u);
+  CHECK_EQ(r.core->landing_free(), 2u);
+  r.core->make_resident(2, {0}, {});
+  CHECK_EQ(r.t->reads_in_flight(), 0u);
+  CHECK_EQ(r.core->landing_free(), 3u);
+  r.verify();
+}
+
+TEST(dg_prefetch_landings_capacity_and_reuse) {
+  for (uint32_t n : {16u, 128u, 384u}) {
+    const auto disk = disk_flags(2 * n, n, n);
+    ResRig r({n, n}, n, 8, 8, false, &disk, 0, 3, 0u, land_tweak(n));
+    r.t->set_async_reads(true, 7);
+    std::vector<int32_t> ids(n);
+    for (uint32_t i = 0; i < n; ++i) ids[i] = int32_t(i);
+    r.t->queue_reads(r.keys_of(1, r.layer(1)));
+    for (int pass = 0; pass < 2; ++pass) {
+      r.core->prefetch_landings(1, ids.data(), int(n));
+      CHECK_EQ(r.core->landing_free(), 0u);
+      CHECK_EQ(r.t->reads_in_flight(), n);
+      r.core->check();
+      r.core->drain();
+      CHECK_EQ(r.t->reads_in_flight(), 0u);
+      CHECK_EQ(r.core->landing_free(), n);
+      r.verify();
+    }
+  }
+}
+
+TEST(dg_prefetch_landings_backpressure_and_close) {
+  const auto disk = land_disk();
+  ResRig r({24, 24, 24}, 24, 8, 8, false, &disk, 4, 3, 0u, land_tweak(2));
+  r.t->set_async_reads(true, 7);
+  r.t->queue_reads({28});
+  r.t->hold_reads({29});
+  r.t->set_abort_unlanded(true);
+  const int32_t ids[] = {4, 5, 6, -1};
+  CHECK(!error_of([&] { r.core->prefetch_landings(1, ids, 4); }, SS_E_INVALID).empty());
+  CHECK_EQ(r.t->reads_in_flight(), 0u);
+  r.core->prefetch_landings(1, ids, 3);
+  CHECK_EQ(r.core->stats().landing_dropped_full, 1u);
+  CHECK(r.core->home(30) == DgCore::Home::File);
+  r.core->check();
+  r.core.reset();
+  CHECK_EQ(r.t->cancelled().size(), 1u);
+  CHECK_EQ(r.t->aborts(), 1u);
+  CHECK_EQ(r.t->reads_in_flight(), 0u);
+}
+
+
 // Off (no landing block) is today's code path: no landing counter moves. With landing blocks but no prediction nothing
 // lands, and every placement, table, victim, counter and slot equals the run without them.
 TEST(dg_landing_off_is_today) {

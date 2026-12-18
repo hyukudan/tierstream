@@ -511,6 +511,8 @@ class DgCore {
   uint32_t policy() const { return c_.scored ? (c_.scored_auto ? 2u : 1u) : 0u; }
   // Between tokens: HOST keys into free slots (no eviction, no bank), synchronously. Returns how many moved.
   uint32_t seed(const std::vector<uint32_t>& keys);
+  void prefetch_landings(int g, const int32_t* ids, int n);
+
   // Between tokens (ss_dg_make_resident): every unit of gated layer g in `units` (distinct, in range) on the device
   // when it returns, its entry uploaded. `other_kept` = the keys every layer keeps, g's current set included (never
   // victims; keys in `units` are not counted). Refused with SS_E_CAPACITY before anything changes when units + distinct
@@ -810,6 +812,8 @@ class DgCore {
   int32_t land_block(int32_t l) const { return int32_t(c_.blocks + c_.disk_staging) + l; }
   static bool file_homed(Home h) { return h == Home::File || h == Home::Landing || h == Home::Landed; }
   bool advise_land(uint32_t g, uint32_t unit);
+  void drain_copies();
+  void enqueue_landing(uint32_t k);
   bool land(uint32_t k);  // false only under disk pressure (retry rolling advice)
   bool end_landing(size_t i);
   void end_landings(const std::function<bool(uint32_t)>& pick);  // the records whose key pick accepts, oldest first
@@ -895,7 +899,7 @@ class DgCore {
   };
   std::vector<int32_t> free_lands_, open_free_lands_;
   std::vector<LandBusy> land_busy_;
-  std::deque<LandRead> landing_;
+  std::vector<LandRead> landing_;
   std::vector<uint32_t> land_owner_;
   uint32_t on_land_ = 0;
   std::vector<uint32_t> late_;  // serve_demand: the layer's misses whose landing read is still in flight

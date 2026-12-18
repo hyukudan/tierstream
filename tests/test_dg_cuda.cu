@@ -1942,10 +1942,14 @@ TEST(dg_cuda_scored_profile) {
 // context's bounded selection, three-tier with mixed pinned and file-only units; the held steps close R6 windows).
 //   ts-test-dg-cuda --only dg_cuda_make_resident_prefill
 //   ts-test-dg-cuda --only dg_cuda_make_resident_prefill_production
-void make_resident_prefill(const char* tag, bool production) {
+void make_resident_prefill(const char* tag, bool production, bool landings = false) {
   Rig r(tag, 64, 16, 8, 10000, true,
         [&](ss_options& o) {
           if (production) sstest::dg_production_options(o);
+          if (landings) {
+            o.dg_landing_blocks = 128;
+            o.dg_landing_max_queued = 4;
+          }
         },
         nullptr, false, 288, [&](std::vector<uint8_t>& t) {
           if (production) sstest::dg_production_tiers(t);
@@ -1982,6 +1986,7 @@ void make_resident_prefill(const char* tag, bool production) {
   Tally decode;
   for (int t = 0; t < 4; ++t) decode.add(r.token(false, false));
   for (int g = 0; g < G; ++g) {
+    if (landings) CHECK_OK(ss_dg_prefetch_landings(r.c, g, ids.data(), U));
     CHECK_OK(ss_dg_make_resident(r.c, g, ids.data(), U));
     std::vector<uint32_t> rows(size_t(G), 0);
     rows[size_t(g)] = 512;  // the prefill rows of g; g holds its set: nothing is exported
@@ -1990,6 +1995,10 @@ void make_resident_prefill(const char* tag, bool production) {
     decode.add(r.token(false, false));
   }
   ss_dg_stats x = r.stats();
+  if (landings) {
+    CHECK(x.landing_issued > 0);
+    CHECK(x.landing_read_bytes > 0);
+  }
   CHECK(x.resident_units > 0);
   CHECK_EQ(x.resident_bytes, x.resident_units * r.m.unit());
   // capacity: 288 kept + 289 more cannot fit; nothing changes
@@ -2077,6 +2086,7 @@ TEST(dg_cuda_disk_queue_auto) {
   }
 }
 
+TEST(dg_cuda_prefetch_landings) { make_resident_prefill("mkresland", true, true); }
 TEST(dg_cuda_make_resident_prefill) { make_resident_prefill("mkres", false); }
 TEST(dg_cuda_make_resident_prefill_production) { make_resident_prefill("mkresp", true); }
 

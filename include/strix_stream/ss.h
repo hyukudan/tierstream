@@ -1422,6 +1422,13 @@ SS_API int ss_budget_ledger_within_caps(const ss_budget_ledger* l);
 #define SS_DG_MAKE_RESIDENT 1
 SS_API ss_status ss_dg_make_resident(ss_ctx* c, int g, const int32_t* ids, int n);
 
+/* Between tokens, enqueue file units of gated layer g in free pinned landing blocks. No device changes or
+ * wait for I/O. Best effort: duplicates, non-file homes and excess ids are skipped (disabled pool: no-op).
+ * dg_landing_max_queued limits active readers. make_resident joins requested reads only. Unused landings
+ * follow normal token expiry and reset rules. ids may be NULL for n = 0. */
+#define SS_DG_PREFETCH_LANDINGS 1
+SS_API ss_status ss_dg_prefetch_landings(ss_ctx* c, int g, const int32_t* ids, int n);
+
 /* Placement rounds (docs/design.md §3.10). Engine thread, between tokens, with the state rules of ss_dg_set_policy.
    Each gated unit has a decayed count s = decay x s + hits, hits = the steps that exported it since the previous round
    (its layer's unique routed ids, counted on the host: no device work). The rank by s is the target placement: the

@@ -110,6 +110,7 @@ DgCore::DgCore(const DgConfig& cfg, DgTransport* t) : c_(cfg), t_(t) {
   served_.assign(gated(), 0);
   for (uint32_t l = c_.landing_blocks; l-- > 0;) free_lands_.push_back(int32_t(l));  // block 0 taken first
   open_free_lands_ = free_lands_;
+  landing_.reserve(c_.landing_blocks);  // publishing a submitted handle must never allocate
   land_busy_.reserve(c_.landing_blocks);  // (the service never allocates for them)
   late_.reserve(c_.max_ids);
 }
@@ -571,11 +572,31 @@ bool DgCore::land(uint32_t k) {
   if (e_[k].landing_error) return true;
   // Never queue advice behind demand or build up a backlog of speculative reads.
   if (!t_->disk_idle()) return false;
-  Entry& x = e_[k];
   reclaim_lands();
+  enqueue_landing(k);
+  return true;
+}
+
+void DgCore::prefetch_landings(int g, const int32_t* ids, int n) {
+  require(!reset_failed_, SS_E_BACKEND, "ss_dg_prefetch_landings: poisoned cache");
+  require(g >= 0 && uint32_t(g) < gated() && n >= 0 && (!n || ids), SS_E_INVALID,
+          "ss_dg_prefetch_landings: bad arguments");
+  for (int i = 0; i < n; ++i)
+    require(ids[i] >= 0 && uint32_t(ids[i]) < units(uint32_t(g)), SS_E_INVALID,
+            "ss_dg_prefetch_landings: id out of range");
+  if (!c_.landing_blocks) return;
+  // Explicit batches may queue behind active hints. Block ownership bounds the backlog.
+  for (int i = 0; i < n; ++i) {
+    const auto k = key(uint32_t(g), uint32_t(ids[i]));
+    if (e_[k].home == Home::File && !e_[k].landing_error) enqueue_landing(k);
+  }
+}
+
+void DgCore::enqueue_landing(uint32_t k) {
+  Entry& x = e_[k];
   if (free_lands_.empty()) {  // a prediction never displaces another landing
     ++st_.landing_dropped_full;
-    return true;  // advice consumed, no retry
+    return;
   }
   const int32_t l = free_lands_.back();
   void* h = nullptr;
@@ -586,7 +607,7 @@ bool DgCore::land(uint32_t k) {
   } catch (...) {  // advice: nothing begun, the block stays free, the key in its file
     if (hotpin()) x.landing_error = std::current_exception();
     ++st_.landing_failed;
-    return true;  // advice consumed, no retry
+    return;
   }
   free_lands_.pop_back();
   x.landing_index = uint32_t(landing_.size());
@@ -599,7 +620,6 @@ bool DgCore::land(uint32_t k) {
   --on_file_;
   ++on_land_;
   ++st_.landing_issued;
-  return true;
 }
 
 void DgCore::erase_landing(size_t i) {
@@ -2583,10 +2603,15 @@ DgCore::ResidentResult DgCore::make_resident(uint32_t g, const std::vector<uint3
           "ss_dg_make_resident: no free slot and no free pinned block to start the write-backs");
   stamp_room("ss_dg_make_resident");
 
-  // drain point: everything settled (reads, copies, deferred and recorded write-backs collected); a device failure
-  // here poisons the core (nothing of this call changed yet)
+  // Settle device work, leaving unrelated landing reads on their workers. The isolated pool
+  // promotes to the front, so promote in reverse order and join each source only at its copy.
   try {
-    drain();
+    drain_pending();
+    for (auto it = ids.rbegin(); it != ids.rend(); ++it) {
+      const auto& x = e_[key(g, *it)];
+      if (x.home == Home::Landing) t_->promote_read(landing_[x.landing_index].handle);
+    }
+    drain_copies();
     for (const Writeback& w : wbs_) t_->event_sync(w.done);
     collect();
     require(wbs_.empty(), SS_E_BACKEND, "ss_dg_make_resident: write-backs not collected");
@@ -2779,10 +2804,15 @@ DgCore::ResidentResult DgCore::make_resident(uint32_t g, const std::vector<uint3
       }
       flush_d2h();
       require(!free_slots_.empty(), SS_E_BACKEND, "ss_dg_make_resident: no slot for a unit");
-      const int32_t slot = free_slots_.back();
-      free_slots_.pop_back();
       const uint32_t k = in[next];
       Entry& x = e_[k];
+      if (x.home == Home::Landing) end_landing(x.landing_index);
+      if (x.landing_error) {
+        io_error = true;
+        std::rethrow_exception(x.landing_error);
+      }
+      const int32_t slot = free_slots_.back();
+      free_slots_.pop_back();
       if (x.home == Home::Host) {
         const int32_t b = x.block;
         transfer(k, slot, b);
@@ -3214,6 +3244,10 @@ void DgCore::drain() {
   drain_pending();  // drain point: a public entry point (between tokens)
   cancel_landings();  // (the ones never started: back to their file; the others landed, or back to it on a failure)
   end_landings([](uint32_t) { return true; });
+  drain_copies();
+}
+
+void DgCore::drain_copies() {
   while (!deferred_.empty()) finish_deferred_front();
   t_->sync(DgTransport::kDem);
   t_->sync(DgTransport::kPf);

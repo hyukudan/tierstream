@@ -959,6 +959,10 @@ ss_status ss_dg_reset_open(ss_ctx* c) {
 ss_status ss_dg_keep(ss_ctx* c, int g, const int32_t* ids, int n) {
   return ctx_guard(c, [&] { dg_ctx(c, "ss_dg_keep").keep(g, ids, n); });
 }
+ss_status ss_dg_prefetch_landings(ss_ctx* c, int g, const int32_t* ids, int n) {
+  return ctx_guard(c, [&] { dg_ctx(c, "ss_dg_prefetch_landings").prefetch_landings(g, ids, n); });
+}
+
 ss_status ss_dg_make_resident(ss_ctx* c, int g, const int32_t* ids, int n) {
   return ctx_guard(c, [&] { dg_ctx(c, "ss_dg_make_resident").make_resident(g, ids, n); });
 }

@@ -152,6 +152,7 @@ typedef ss_tier_mode ts_tier_mode;
 #define TS_DG_PF_ADMIT SS_DG_PF_ADMIT
 #define TS_DG_PF_REVERT SS_DG_PF_REVERT
 #define TS_DG_PRED_SHADOW SS_DG_PRED_SHADOW
+#define TS_DG_PREFETCH_LANDINGS SS_DG_PREFETCH_LANDINGS
 #define TS_DG_PROTOCOL SS_DG_PROTOCOL
 #define TS_DG_RESET_OPEN SS_DG_RESET_OPEN
 #define TS_DG_RESIDENCY SS_DG_RESIDENCY
@@ -280,6 +281,7 @@ TS_API ss_status ts_budget_ledger_stats(const ss_budget_ledger* l, ss_budget_sta
 TS_API ss_status ts_budget_ledger_observe(ss_budget_ledger* l, const char* stage, uint64_t device_used_bytes, uint64_t host_used_bytes);
 TS_API int ts_budget_ledger_within_caps(const ss_budget_ledger* l);
 TS_API ss_status ts_dg_make_resident(ss_ctx* c, int g, const int32_t* ids, int n);
+TS_API ss_status ts_dg_prefetch_landings(ss_ctx* c, int g, const int32_t* ids, int n);
 TS_API void ts_dg_round_defaults_sized(ss_dg_round_params* p, uint32_t size);
 TS_API ss_status ts_dg_round_sized(ss_ctx* c, const ss_dg_round_params* p, ss_dg_round_result* out, uint32_t size);
 TS_API ss_status ts_dg_round_cancel(ss_ctx* c);

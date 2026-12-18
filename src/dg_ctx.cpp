@@ -808,6 +808,17 @@ class DeviceDgCtx final : public DgCtx {
     core_->set_range_uploads(steps_.any_held());
   }
 
+  void prefetch_landings(int g, const int32_t* ids, int n) override {
+    require(!in_token_, SS_E_INVALID, "ss_dg_prefetch_landings: between tokens only");
+    require(!poisoned_, SS_E_BACKEND, "ss_dg_prefetch_landings: poisoned context");
+    require(!device_busy_ && dg_load_acquire(m_.done) == seq_ && dg_load_acquire(m_.began) == seq_, SS_E_BACKEND,
+            "ss_dg_prefetch_landings: device sequence desync");
+    const auto state = svc_->wait_terminal(seq_, std::chrono::milliseconds(0));
+    require(seq_ ? state == DgService::kServed : state == DgService::kIdle, SS_E_BACKEND,
+            "ss_dg_prefetch_landings: service does not have terminal ownership");
+    core_->prefetch_landings(g, ids, n);
+  }
+
   void make_resident(int g, const int32_t* ids, int n) override {
     require(!in_token_, SS_E_INVALID, "ss_dg_make_resident: between tokens only");
     require(!poisoned_, SS_E_BACKEND, "ss_dg_make_resident: poisoned context");

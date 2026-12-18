@@ -35,6 +35,7 @@ class DgCtx {
   virtual void reset_open() = 0;
   virtual void seed(int layer, const int32_t* units, int n) = 0;
   virtual void keep(int g, const int32_t* ids, int n) = 0;
+  virtual void prefetch_landings(int g, const int32_t* ids, int n) = 0;
   virtual void make_resident(int g, const int32_t* ids, int n) = 0;
   // Placement rounds (ss.h SS_DG_ROUNDS): between tokens; the cancellation from any thread.
   virtual void round(const DgRoundIn& in) = 0;
