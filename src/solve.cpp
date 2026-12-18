@@ -646,7 +646,7 @@ Json solve(const RecipeStack& stack, const std::string& route, const Json& probe
       pin.context = &context;
     }
     PlaceResult pr = place(pin);
-    Json requires = Json::array();
+    Json requirements = Json::array();
     Components hypo;
     if (!pr.errors.empty() && pr.computed && !comps.has("file_expert_tier")) {
       // FILE not declared yet (§3.9 Availability): plan the row hypothetically with the capability and the FILE
@@ -682,7 +682,7 @@ Json solve(const RecipeStack& stack, const std::string& route, const Json& probe
         PlaceResult g = place(pin);
         if (g.errors.empty()) {
           pr = g;
-          requires.push(Json::string("file_expert_tier"));
+          requirements.push(Json::string("file_expert_tier"));
         }
       }
     }
@@ -696,7 +696,7 @@ Json solve(const RecipeStack& stack, const std::string& route, const Json& probe
     ch["lang"] = Json::string(x.lang);
     row["choice"] = ch;
     row["components_sha256"] = Json::string(comps.sha256);
-    row["requires"] = requires;
+    row["requires"] = requirements;
     Json pl = Json::object();
     if (!pr.errors.empty()) {
       Json rf = Json::object();
@@ -744,7 +744,7 @@ Json solve(const RecipeStack& stack, const std::string& route, const Json& probe
     pl["file_units"] = Json::number(file);
     row["placement"] = pl;
     if (!pick.empty() && x.id == pick) {
-      require(requires.arr.empty(), SS_E_RECIPE, "PL_E_CAPABILITY picked row requires file_expert_tier");
+      require(requirements.arr.empty(), SS_E_RECIPE, "PL_E_CAPABILITY picked row requires file_expert_tier");
       // Write the existing recipe-overrides-v1 syntax, then parse and apply those exact bytes before checking.
       picked_overrides = "schema = \"tierstream/recipe-overrides-v1\"\nrecipe = " +
                          json_write(Json::string(stack.effective().name)) + "\n[set]\n";

@@ -3757,7 +3757,7 @@ Shape with_reads(const Shape& base, int how) {
 
 TEST(dg_three_tier_runs) {
   ts::DgStats sum{};
-  uint64_t reads = 0, overlapped = 0, max_in_flight = 0, ooo = 0, carried = 0, carried_bytes = 0, read_bytes = 0;
+  uint64_t overlapped = 0, max_in_flight = 0, ooo = 0, carried = 0, carried_bytes = 0, read_bytes = 0;
   for (const Shape* base : kTierShapes)
     for (int how = 0; how < 3; ++how)
     for (uint64_t seed = 1; seed <= 12; ++seed) {
@@ -3782,7 +3782,6 @@ TEST(dg_three_tier_runs) {
                      &ts::DgStats::inclusive_drops, &ts::DgStats::bank_serves, &ts::DgStats::resurrected,
                      &ts::DgStats::prefetched, &ts::DgStats::evict_short, &ts::DgStats::l1_reverted})
         sum.*f += o.st.*f;
-      reads += o.st.disk_reads;
     }
   std::printf("  disk reads %llu (stage waits %llu), pinned drops %llu, victim discards %llu, clean copies kept %llu "
               "dropped %llu, banks %llu, resurrections %llu, prefetched %llu, short %llu, l1 reverted %llu\n",

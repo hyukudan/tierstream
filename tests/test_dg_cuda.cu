@@ -326,7 +326,7 @@ struct Rig {
     (void)cudaGraphDestroy(gr);
   }
 
-  uint32_t pick(int L) {
+  uint32_t pick(int /*layer*/) {
     const double x = std::uniform_real_distribution<double>(0, 1)(rng);
     return uint32_t(double(m.U) * x * x * x) % uint32_t(m.U);
   }
