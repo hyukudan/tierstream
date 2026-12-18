@@ -278,7 +278,15 @@ std::vector<uint64_t> weighted_placement(const ts::Json& j, uint64_t size, ts::S
     require(weight && weight <= UINT32_MAX, SS_E_DESC, "invalid drive weight");
     weights.push_back(int64_t(weight));
   }
-  const auto normal = schedule(weights);
+  auto normal = schedule(weights);
+  if (const auto* slots = j.find("schedule")) {
+    require(slots->is_array() && slots->arr.size() == normal.size(), SS_E_DESC, "expected eight drive indices");
+    for (size_t i = 0; i < normal.size(); ++i) {
+      auto id = ts::json_u64(slots->arr[i], "schedule");
+      require(id < weights.size(), SS_E_DESC, "schedule drive out of range");
+      normal[i] = size_t(id);
+    }
+  }
   const uint64_t excluded = j.find("exclude_drive") ? ts::json_u64(field(j, "exclude_drive"), "exclude_drive")
                                                    : weights.size() - 1;
   require(excluded && excluded < weights.size(), SS_E_DESC, "invalid excluded secondary");
@@ -308,6 +316,21 @@ std::vector<uint64_t> placement(const fs::path& ranges, const std::string& base,
   require(ts::json_str(field(j, "primary"), "primary") == base &&
               ts::json_u64(field(j, "size"), "size") == size, SS_E_DESC, "ranges primary basename or size mismatch");
   require(size <= ts::kStripeMaxPrimary, SS_E_DESC, "primary too large");
+  // The multi-drive planner resolves weights and guards across all source files.
+  // Keep data movement, hashing and atomic publication in the native writer.
+  if (schema == "tierstream/stripe-ranges-v3" && grid) {
+    *grid = ts::expert_grid(ts::json_u64(field(j, "expert_bytes"), "expert_bytes"), size);
+    const auto& ids = field(j, "chunks");
+    require(ids.is_array() && grid->count(size) <= ts::kStripeMaxChunks, SS_E_DESC, "invalid chunk list");
+    std::vector<uint64_t> chunks;
+    for (const auto& item : ids.arr) {
+      const auto id = ts::json_u64(item, "chunk");
+      require(id < grid->count(size) && (chunks.empty() || id > chunks.back()), SS_E_DESC,
+              "expected increasing in-range chunk indices");
+      chunks.push_back(id);
+    }
+    return chunks;
+  }
   if (schema == "tierstream/stripe-ranges-v2" && grid) return weighted_placement(j, size, *grid);
   require(schema == "tierstream/stripe-ranges-v1", SS_E_DESC, "invalid stripe ranges schema");
   const uint64_t count = (size + chunk - 1) / chunk;

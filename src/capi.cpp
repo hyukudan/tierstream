@@ -250,6 +250,15 @@ ss_status capi_guard(const std::function<void()>& f) { return guard(f); }
 ss_status capi_give_text(const std::string& s, char** out, size_t* len) { return give_text(s, out, len); }
 }  // namespace ts
 
+namespace tierstream::moe::detail {
+uint32_t top_k(const ss_desc* d, int layer) {
+  return uint32_t(d->d.layers[size_t(layer)].top_k);
+}
+void set_fixed(ss_plan* plan, std::vector<uint32_t> keys) {
+  plan->p.fixed_keys = std::move(keys);
+}
+}  // namespace tierstream::moe::detail
+
 extern "C" {
 
 const char* ss_last_error(void) { return g_err.c_str(); }

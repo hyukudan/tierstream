@@ -4586,7 +4586,8 @@ struct ResRig {
   std::mt19937_64 rng{11};
   ResRig(const std::vector<uint32_t>& units, uint32_t residents, uint32_t spares, uint32_t host_spares,
          bool scored = false, const std::vector<uint8_t>* disk = nullptr, uint32_t home_blocks = 0,
-         uint64_t seed = 7, uint32_t inclusive = 0, const std::function<void(DgConfig&)>& tweak = nullptr) {
+         uint64_t seed = 7, uint32_t inclusive = 0, const std::function<void(DgConfig&)>& tweak = nullptr,
+         const std::vector<uint32_t>& fixed = {}) {
     for (uint32_t u : units) keys += u;
     G = uint32_t(units.size());
     c.n_units = units;
@@ -4612,7 +4613,7 @@ struct ResRig {
     core = std::make_unique<DgCore>(c, t.get());
     std::vector<uint32_t> order;
     for (uint32_t k = 0; k < (disk ? keys : residents); ++k) order.push_back(k);
-    core->place(order, disk);
+    core->place(order, disk, fixed);
     for (uint32_t k = 0; k < keys; ++k) {
       if (core->slot_of(k) >= 0) t->fill_slot(core->slot_of(k), int32_t(k));
       if (core->block_of(k) >= 0) t->fill_block(core->block_of(k), int32_t(k));
@@ -4734,6 +4735,21 @@ Shape with_resident(const Shape& base, bool resident, uint32_t skip) {
 }
 
 }  // namespace
+
+TEST(dg_fixed_residents) {
+  for (bool scored : {false, true}) {
+    ResRig r({16, 16, 16}, 20, 8, 8, scored, nullptr, 0, 7, 0, nullptr, {47, 46});
+    for (unsigned i = 0; i < 32; ++i) {
+      r.token(r.routes(4), all_run(3), {});
+      r.core->make_resident(i % 2, r.layer(i % 2), {});
+      r.core->round(ts::DgRoundIn{}, {});
+      r.verify();
+      CHECK_EQ(r.core->slot_of(47), 0);
+      CHECK_EQ(r.core->slot_of(46), 1);
+    }
+    CHECK(r.core->stats().evicted > 0);
+  }
+}
 
 // A whole layer made resident where it fits: every unit on the device with its file bytes, kept, its entries
 // published; a step that exports no layer reads the kept slots through the table; after the release the next decode

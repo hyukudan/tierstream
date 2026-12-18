@@ -417,6 +417,11 @@ void run_weighted(const fs::path& root) {
 }
 
 int main(int argc, char** argv) {
+  // Python integration fixtures live on a single temporary volume.
+  if (argc >= 4 && (std::string(argv[1]) == "make" || std::string(argv[1]) == "verify")) {
+    test_allow_same_volume = true;
+    return stripe_main(argc, argv);
+  }
   fs::path root;
   try {
     check(argc == 3, "test needs fixture parent and executable");
