@@ -7780,7 +7780,7 @@ TEST(dg_landing_layer_token) {
 TEST(dg_landing_runs) {
   ts::DgStats sum{};
   uint64_t runs = 0;
-  auto one = [&](const Shape& sh, uint64_t seed, bool exact) {
+  auto one = [&](const Shape& sh, uint64_t seed) {
     const Outcome o = run(sh, 40, seed, DgCore::kNoMutation);
     ++runs;
     if (!o.violation.empty()) std::printf("  seed %llu: %s\n", (unsigned long long)seed, o.violation.c_str());
@@ -7788,8 +7788,7 @@ TEST(dg_landing_runs) {
     const ts::DgStats& s = o.st;
     const uint64_t accounted = s.landing_promoted + s.landing_expired + s.landing_expired_layer + s.landing_failed +
                                s.landing_cancelled + o.landed_end;
-    if (exact) CHECK_EQ(s.landing_issued, accounted);
-    else CHECK(s.landing_issued >= accounted);
+    CHECK_EQ(s.landing_issued, accounted);
     CHECK_EQ(s.landing_read_bytes + s.landing_aborted_bytes,
              (s.landing_issued - s.landing_failed - s.landing_cancelled) * 8192u);
     CHECK_EQ(s.landing_yields * 4096u, s.landing_aborted_bytes);  // (the script: one yield, 4096 bytes per abort)
@@ -7812,13 +7811,13 @@ TEST(dg_landing_runs) {
         sh.clean = seed % 5 == 0;
         sh.cancel_unlanded = how == 1 && seed % 2 == 0;  // (the reads not landed at a boundary never started)
         sh.abort_unlanded = how == 1 && seed % 3 != 2;   // (chunked: a read dropped at its layer stops part-way)
-        one(sh, seed, true);
+        one(sh, seed);
       }
   for (uint64_t seed = 1; seed <= 6; ++seed) {
     Shape sh = with_resident(with_reads(kDiskPredict, int(seed % 3)), true, seed % 2 ? 4 : 0);
     sh.landing = 4;
     sh.landing_ttl = seed % 2 ? 2 : 0;
-    one(sh, seed, false);
+    one(sh, seed);
   }
   std::printf("  %llu runs: landings issued %llu, promoted %llu (late %llu), expired %llu, dropped full %llu, "
               "cancelled %llu, expired at their layer %llu, skipped (layer passed) %llu\n",

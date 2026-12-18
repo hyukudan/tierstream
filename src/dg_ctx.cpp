@@ -16,11 +16,13 @@
 #if defined(SS_WITH_CUDA) || defined(TS_DG_HIP)
 #ifdef TS_DG_HIP
 #include <hip/hip_runtime.h>
+#include <sys/mman.h>
 #else
 #include <cuda.h>
 #include <cuda_runtime.h>
 #endif
 
+#include <future>
 #include <thread>
 
 #include "budget.hpp"
@@ -65,6 +67,31 @@ void mapped_alloc(void** p, size_t bytes, unsigned flags, const char* what) {
     fail(SS_E_UNSUPPORTED, "device-gated HIP requires identical host and device addresses");
   }
 }
+// Driver-owned HIP pages reject Linux direct I/O. Register ordinary pages
+// instead, and publish only their device alias to kernels (HSA_USE_SVM=0).
+void* io_alloc(size_t bytes, unsigned flags, void** device, const char* what) {
+  if (!bytes) bytes = 1;
+  void* host = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (host == MAP_FAILED) fail(SS_E_NOMEM, what);
+  // Registration alone allows reclaim during later GPU allocations.
+  // A low RLIMIT_MEMLOCK still permits correct direct I/O.
+  if (mlock(host, bytes)) std::fprintf(stderr, "dg_load %s: mlock unavailable, pages may swap\n", what);
+  const unsigned reg = hipHostRegisterMapped | ((flags & hipHostMallocCoherent) ? 0u : hipExtHostRegisterCoarseGrained);
+  auto status = hipHostRegister(host, bytes, reg);
+  if (status == hipSuccess) {
+    status = hipHostGetDevicePointer(device, host, 0);
+    if (status == hipSuccess) return host;
+    (void)hipHostUnregister(host);
+  }
+  (void)munmap(host, bytes);
+  ck(status, what);
+  return nullptr;
+}
+
+void io_free(void* host, size_t bytes) {
+  if (hipHostUnregister(host) == hipSuccess) (void)munmap(host, bytes ? bytes : 1);
+}
+
 constexpr unsigned coherent = hipHostMallocMapped | hipHostMallocCoherent;
 
 #else
@@ -968,7 +995,12 @@ class DeviceDgCtx final : public DgCtx {
     v->slot_of = slot_of_;
     v->unit_base = dev_.unit_base;
     v->abort = dev_.abort;
-    for (size_t p = 0; p < x_.part_bytes.size(); ++p) v->parts[p] = {arena_[p], x_.part_bytes[p], x_.part_bytes[p]};
+#ifdef TS_DG_HIP
+    const auto& device_arena = gpu_arena_;
+#else
+    const auto& device_arena = arena_;
+#endif
+    for (size_t p = 0; p < x_.part_bytes.size(); ++p) v->parts[p] = {device_arena[p], x_.part_bytes[p], x_.part_bytes[p]};
     v->absent_err = dev_.absent_err;
   }
 
@@ -1864,7 +1896,15 @@ class DeviceDgCtx final : public DgCtx {
     for (uint32_t i = 0; i < x_.bounce_readers; ++i)
       bounces_.push_back(std::make_unique<DgBounce>(size_t(x_.bounce_bytes), size_t(max_align)));
 #ifdef TS_DG_HIP
-    pin(reinterpret_cast<void**>(&staging_), size_t(x_.staging_bytes), coherent, "HIP reset scratch");
+    if (o_.direct_io) {
+      void* gpu = nullptr;
+      staging_ = static_cast<char*>(io_alloc(size_t(x_.staging_bytes), coherent, &gpu, "HIP direct reset scratch"));
+    } else {
+      pin(reinterpret_cast<void**>(&staging_), size_t(x_.staging_bytes), coherent, "HIP reset scratch");
+    }
+    arena_.reserve(x_.part_bytes.size());
+    gpu_arena_.reserve(x_.part_bytes.size());
+    chunks_.reserve(x_.L);
 #else
     pin(reinterpret_cast<void**>(&staging_), size_t(x_.staging_bytes), cudaHostAllocPortable,  // also the reset spare
         "cudaHostAlloc (staging)");
@@ -1877,7 +1917,14 @@ class DeviceDgCtx final : public DgCtx {
     for (uint64_t pb : x_.part_bytes) {
       void* a = nullptr;
 #ifdef TS_DG_HIP
-      mapped_alloc(&a, size_t(uint64_t(x_.slots) * pb), hip_slot_mem(), "HIP arena");
+      void* gpu = nullptr;
+      const auto bytes = size_t(uint64_t(x_.slots) * pb);
+      if (o_.direct_io) a = io_alloc(bytes, hip_slot_mem(), &gpu, "HIP direct arena");
+      else {
+        mapped_alloc(&a, bytes, hip_slot_mem(), "HIP arena");
+        gpu = a;
+      }
+      gpu_arena_.push_back(static_cast<char*>(gpu));
       arena_.push_back(static_cast<char*>(a));
       std::memset(at(a, uint64_t(x_.guard_slot) * pb), 0, size_t(pb));
     }
@@ -1973,7 +2020,9 @@ class DeviceDgCtx final : public DgCtx {
     charges_.charge(SS_BUDGET_PINNED, "dg landing blocks", uint64_t(x_.L) * x_.host_stride);
     for (uint32_t i = 0; i < x_.L; ++i) {
       void* block = nullptr;
-      pin(&block, size_t(x_.host_stride), coherent, "HIP landing block");
+      void* gpu = nullptr;
+      if (o_.direct_io) block = io_alloc(size_t(x_.host_stride), coherent, &gpu, "HIP direct landing");
+      else pin(&block, size_t(x_.host_stride), coherent, "HIP landing block");
       chunks_.push_back(block);
       blocks_.push_back(static_cast<char*>(block));
     }
@@ -2216,8 +2265,34 @@ class DeviceDgCtx final : public DgCtx {
     DgLoadStats load;
 #ifdef TS_DG_HIP
     // Placement may differ from the planned keys when the engine supplies a seed.
-    for (uint32_t k = 0; k < x_.keys; ++k)
-      if (core_->slot_of(k) >= 0) read_slot(0, k, core_->slot_of(k), &load);
+    // The slot map is immutable until startup completes. Use the already
+    // budgeted reader scratch and disjoint slots, without a host load ring.
+    const uint32_t readers = std::max(1u, std::min(x_.disk_queue, x_.bounce_readers));
+    std::fprintf(stderr, "dg_load HIP slot readers=%u\n", readers);
+    std::atomic<uint32_t> next{0};
+    auto fill = [&](uint32_t reader) {
+      DgLoadStats local;
+      for (;;) {
+        const auto k = next.fetch_add(1, std::memory_order_relaxed);
+        if (k >= x_.keys) break;
+        const auto slot = core_->slot_of(k);
+        if (slot >= 0) read_slot(reader, k, slot, &local);
+      }
+      return local;
+    };
+    // Futures join on unwinding too, before any captured state is destroyed.
+    std::vector<std::future<DgLoadStats>> workers;
+    for (uint32_t i = 1; i < readers; ++i)
+      workers.push_back(std::async(std::launch::async, fill, i));
+    load = fill(0);
+    for (auto& worker : workers) {
+      const auto local = worker.get();
+      load.read_calls += local.read_calls;
+      load.read_bytes += local.read_bytes;
+      load.bounce_bytes += local.bounce_bytes;
+      load.pieces += local.pieces;
+      load.hash_seconds += local.hash_seconds;
+    }
     load.payload_bytes = uint64_t(x_.keys - core_->file_units()) * x_.unit_bytes;
     load.read_seconds = std::chrono::duration<double>(Clock::now()-fill_start).count();
 #else
@@ -2379,13 +2454,17 @@ class DeviceDgCtx final : public DgCtx {
     core_.reset();
     transport_.reset();
 #ifdef TS_DG_HIP
-    for (char* a : arena_) (void)hipHostFree(a);
+    for (size_t p = 0; p < arena_.size(); ++p) {
+      if (o_.direct_io) io_free(arena_[p], size_t(uint64_t(x_.slots) * x_.part_bytes[p]));
+      else (void)hipHostFree(arena_[p]);
+    }
+    gpu_arena_.clear();
     arena_.clear();
     if (slot_of_) (void)hipHostFree(slot_of_);
     if (ctl_) (void)hipHostFree(ctl_);
     if (mapped_) (void)hipHostFree(mapped_);
-    for (void* c : chunks_) (void)hipHostFree(c);
-    if (staging_) (void)hipHostFree(staging_);
+    for (void* c : chunks_) o_.direct_io ? io_free(c, size_t(x_.host_stride)) : (void)hipHostFree(c);
+    if (staging_) o_.direct_io ? io_free(staging_, size_t(x_.staging_bytes)) : (void)hipHostFree(staging_);
     if (gts_h_) (void)hipHostFree(gts_h_);
 #else
     for (char* a : arena_) cudaFree(a);
@@ -2417,6 +2496,9 @@ class DeviceDgCtx final : public DgCtx {
   uint32_t module_loading_ = 0;                       // ss_dg_stats.cuda_module_loading (0 unknown, 1 eager, 2 lazy)
   std::vector<std::string> notices_;                  // the open's notices (the stats JSON)
   char* staging_ = nullptr;
+#ifdef TS_DG_HIP
+  std::vector<char*> gpu_arena_;
+#endif
   std::vector<char*> arena_;
   int32_t* slot_of_ = nullptr;
   uint32_t* ctl_ = nullptr;
