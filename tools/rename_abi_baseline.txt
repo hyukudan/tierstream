@@ -2,6 +2,8 @@
 # symbol of its CPU archive (dumpbin /symbols strix_stream.lib), and the SHA-256 of include/strix_stream/ss.h.
 # Checked by tools/check_old_symbols.py. Never regenerated from the current tree.
 ss.h-sha256 bdc137af7b7969da4abb395561d4d8fad60eab402030a5faff27d12bbd62cec9
+# Add deferred DG admission functions and standalone stats. Existing declarations unchanged.
+ss.h-sha256 01ea3f91b7bc62d8fbe774cbd3a25a4660d3c549f1c36f7bc21acef3b517b4cc
 # Append sized DG tier counters, pruning stats and landing/arena APIs
 ss.h-sha256 58ba690717599e7be079c94e2a0baa62395cb49d25d56fdf542b64e61dbab6ce
 # Spec-7 appended expert_d2h_bytes to ss_dg_stats

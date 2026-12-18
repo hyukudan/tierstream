@@ -24,7 +24,7 @@ class Sha256 {
   unsigned char buf_[64];
   size_t buf_len_ = 0;
   uint64_t total_ = 0;
-  void* cng_ = nullptr;
+  [[maybe_unused]] void* cng_ = nullptr;
 };
 
 }  // namespace ts

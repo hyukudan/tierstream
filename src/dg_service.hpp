@@ -107,8 +107,8 @@ class DgService {
   std::vector<uint32_t> last_flag_;      // per gated layer: the last token that exported it (0 = none yet)
   std::vector<DgLayerTimeline> tl_, tl_done_;
   std::atomic<bool> new_origin_{false};
-  bool boosted_ = false;
-  void* av_ = nullptr;  // the MMCSS task handle (Windows)
+  [[maybe_unused]] bool boosted_ = false;
+  [[maybe_unused]] void* av_ = nullptr;  // the MMCSS task handle (Windows)
 };
 
 }  // namespace ts

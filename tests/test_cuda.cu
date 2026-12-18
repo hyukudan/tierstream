@@ -96,11 +96,13 @@ struct Run {
 // Opens the context. On a unified backend an exclusive context must be refused (design §3.5): the case checks the
 // refusal and ends there.
 bool open_ctx(Run& r) {
-  if (SS_TEST_UNIFIED && r.b.tier_mode == SS_TIER_MODE_EXCLUSIVE) {
+#if SS_TEST_UNIFIED
+  if (r.b.tier_mode == SS_TIER_MODE_EXCLUSIVE) {
     CHECK_EQ(int(ss_open(r.d, &r.b, r.p, &r.o, &r.c)), int(SS_E_UNSUPPORTED));
     std::printf("  exclusive refused on %s (unified memory), as designed\n", SS_TEST_RUNTIME);
     return false;
   }
+#endif
   CHECK_OK(ss_open(r.d, &r.b, r.p, &r.o, &r.c));
   return r.c != nullptr;
 }

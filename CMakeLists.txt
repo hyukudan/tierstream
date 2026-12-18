@@ -295,6 +295,8 @@ if(TS_TESTS)
   add_test(NAME pack COMMAND ts-test-pack ${CMAKE_CURRENT_BINARY_DIR}/pack-test $<TARGET_FILE:ts-pack>
            $<TARGET_FILE:ts-stripe>)
   set_tests_properties(pack PROPERTIES TIMEOUT 120)
+  add_test(NAME ordered_gateup_spans COMMAND ts-test-dg-load ordered_gateup_spans)
+  add_test(NAME spec_deferred_admit COMMAND ts-test-dg spec_deferred_admit)
   add_test(NAME dg-matrix-prefix COMMAND ts-test-dg-load dg_matrix_prefix_generation_and_fences)
   add_test(NAME dg-running-promotion COMMAND ts-test-dg-load dg_running_promotion_keeps_cursor)
   add_test(NAME dg-fragment-priority COMMAND ts-test-dg-load dg_isolated_fragment_priority_and_accounting)

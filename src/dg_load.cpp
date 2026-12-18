@@ -450,10 +450,45 @@ void dg_read_unit(const Desc& d, const std::vector<std::unique_ptr<SourceFile>>&
   }
 }
 
+uint64_t dg_validate_spans(const std::vector<ts_dg_matrix_span>& spans, unsigned early, uint64_t total) {
+  require(early && early < spans.size(), SS_E_INVALID, "matrix needs both phases");
+  auto sorted = spans;
+  std::sort(sorted.begin(), sorted.end(), [](auto a, auto b) { return a.offset < b.offset; });
+  uint64_t end = 0, bytes = 0;
+  for (auto s : sorted) {
+    require(s.offset == end && s.bytes && s.bytes <= total - end, SS_E_INVALID, "invalid matrix partition");
+    end += s.bytes;
+  }
+  require(end == total, SS_E_INVALID, "incomplete matrix partition");
+  for (unsigned i = 0; i < early; ++i) bytes += spans[i].bytes;
+  return bytes;
+}
+
+// Scoped to the worker step, including a final chunk racing a landing abort.
+static thread_local std::atomic<DgPublication>* publication = nullptr;
+
+static bool can_publish(uint64_t left) {
+  if (!publication) return true;
+  auto pending = DgPublication::Pending;
+  if (left) return publication->load() == pending;
+  // FULL and cancellation compete for the same transition. Once FULL
+  // has been claimed an abort is too late, even during the callback.
+  return publication->compare_exchange_strong(pending, DgPublication::Complete);
+}
+
 uint64_t dg_read_unit_chunk(const Desc& d, const std::vector<std::unique_ptr<SourceFile>>& files, DgUnitChunks& c,
                             void* bounce, uint64_t bounce_bytes, uint64_t* digest, DgLoadStats* stats,
                             uint64_t subread) {
   const Layer& l = d.layers[size_t(c.layer)];
+  auto* order = c.matrix && !c.matrix->spans.empty() ? c.matrix.get() : nullptr;
+  uint64_t dst_offset = c.done;
+  if (order && order->index < order->spans.size()) {
+    dst_offset = order->spans[order->index].offset + order->within;
+    c.at = dst_offset;
+    c.part = 0;
+    while (c.part < l.parts.size() && c.at >= l.parts[c.part].bytes)
+      c.at -= l.parts[c.part++].bytes;
+  }
   auto skip_empty = [&] {
     while (c.part < l.parts.size() && l.parts[c.part].bytes == 0) ++c.part;
   };
@@ -480,8 +515,9 @@ uint64_t dg_read_unit_chunk(const Desc& d, const std::vector<std::unique_ptr<Sou
       if (remaining < end - c.at)
         end = c.at + remaining;
     }
+    if (order) end = std::min(end, c.at + (order->spans[order->index].bytes - order->within));
     const uint64_t n = end - c.at, off = F + c.at;
-    char* out = c.dst + c.done;
+    char* out = c.dst + dst_offset;
     if (subread && (!f.direct() || (off % al == 0 && n % al == 0 && uintptr_t(out) % al == 0))) {
       std::vector<RawFile::Piece> pieces;
       append_subreads(pieces, f, out, off, n, subread);
@@ -494,9 +530,17 @@ uint64_t dg_read_unit_chunk(const Desc& d, const std::vector<std::unique_ptr<Sou
     } else {
       read_range(f, al, off, out, n, bounce, bounce_bytes, stats);
     }
-    if (c.hash) {  // this chunk's bytes, landed: the unit's bytes in order
+    if (order) {
+      order->within += n;
+      if (order->within == order->spans[order->index].bytes) {
+        ++order->index;
+        order->within = 0;
+      }
+    }
+    if (c.hash && (!order || order->index == order->spans.size())) {
       const auto hash_start = std::chrono::steady_clock::now();
-      c.digest.update(out, size_t(n));
+      if (order) c.digest.update(c.dst, size_t(c.done + n));
+      else c.digest.update(out, size_t(n));
       if (stats)
         stats->hash_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - hash_start).count();
     }
@@ -518,7 +562,7 @@ uint64_t dg_read_unit_chunk(const Desc& d, const std::vector<std::unique_ptr<Sou
       fail(SS_E_HASH, "unit (" + std::to_string(c.layer) + ", " + std::to_string(c.unit) +
                       ") bytes differ from the descriptor hash");
   }
-  if (c.matrix) c.matrix->publish(c.layer, c.unit, c.dst, c.done, left);
+  if (c.matrix && can_publish(left)) c.matrix->publish(c.layer, c.unit, c.dst, c.done, left);
   return left;
 }
 
@@ -800,6 +844,7 @@ DgReadPool::~DgReadPool() {
     std::unique_lock<std::mutex> lk(mu_);
     queue_.clear();  // never started (or yielded part-way): nothing writes for them any more
     landing_.clear();
+    for (auto& job : jobs_) if (job->landing) job->cancel_publication();
     stop_ = true;  // (a chunked read running stops at its next chunk)
     done_cv_.wait(lk, [&] { return running_ == 0; });
   }
@@ -841,11 +886,13 @@ void DgReadPool::work(uint32_t worker) {
       uint64_t left = 0;
       try {
         ReadScope scope(lease);
+        publication = &j->publication;
         if (j->step) left = j->step(worker);
         else j->read(worker);
       } catch (...) {
         error = std::current_exception();
       }
+      publication = nullptr;
       const uint64_t ns = uint64_t(
           std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
       bool more = false, landings = false, demands = false;
@@ -860,7 +907,7 @@ void DgReadPool::work(uint32_t worker) {
         j->left = left;
         j->error = error;
         // only a landing read stops part-way (a wait made the others demands: their bytes are needed)
-        const bool stop = left && !error && (stop_ || (j->landing && j->stop));
+        const bool stop = !error && ((left && stop_) || (j->step && j->landing && j->publication == DgPublication::Cancelled));
         if (!left || error || stop) {
           j->done = true;
           j->aborted = stop;
@@ -980,7 +1027,7 @@ void DgReadPool::abort(void* handle) noexcept {
     std::lock_guard<std::mutex> lk(mu_);
     if (p->done || !p->landing) return;  // finished, or a demand now
     if (!p->queued) {  // running: stops at its next chunk (a whole read at its end)
-      p->stop = true;
+      p->cancel_publication();
       return;
     }
     p->queued = false;
@@ -1015,7 +1062,7 @@ void DgReadPool::promote(void* handle) {
     p->lease = {ReadClass::Demand, ReadClock::now()};
     cv_.notify_all();
   }
-  if (p->landing && !p->stop && !p->done) {  // a landing read needed now: a demand (an aborted one is only ended)
+  if (p->landing && p->publication != DgPublication::Cancelled && !p->done) {  // a landing read needed now: a demand (an aborted one is only ended)
     p->inherited = p->predicted;
     if (p->queued) {
       p->lease = {ReadClass::Demand, ReadClock::now()};

@@ -358,13 +358,14 @@ Components components_from_json(const Json& doc) {
       bad("elastic.per_layer_units", "does not divide units_total");
   }
 
-  const Json& cfg = need(doc, "config", "components-v1");
+  const std::string root_path = "components-v1";
+  const Json& cfg = need(doc, "config", root_path);
   {  // config.cache_config (rev 16): every option that sizes or steers the expert cache, a table of scalars
     // the other config values: scalars or tables of scalars (e.g. config.window, rev 18)
     Json rest = cfg;
     if (rest.is_object()) rest.obj.erase("cache_config");
     if (rest.is_object()) rest.obj.erase("shapes");
-    if (rest.is_object())
+    if (rest.is_object()) {
       for (auto it = rest.obj.begin(); it != rest.obj.end();)
         if (it->second.is_object()) {
           scalars_only(it->second, "config." + it->first);
@@ -372,6 +373,7 @@ Components components_from_json(const Json& doc) {
         } else {
           ++it;
         }
+    }
     scalars_only(rest, "config");
     if (const Json* sh = cfg.find("shapes")) {  // config.shapes (rev 18): the finite shape set, tables of scalars
       if (!sh->is_array()) bad("config.shapes", "expected an array of shape tables");
@@ -424,7 +426,7 @@ Components components_from_json(const Json& doc) {
         bad("capabilities", "\"" + c.capabilities[i] + "\" is listed twice");
   }
 
-  const Json& ctx = need(doc, "context", "components-v1");
+  const Json& ctx = need(doc, "context", root_path);
   if (!ctx.is_object()) bad("context", "expected an object keyed by arch");
   for (const auto& kv : ctx.obj) {  // allowances only: a measured value belongs to context-v1
     if (!arch_ok(kv.first)) bad("context." + kv.first, "not an arch (sm_XY | gfxNNNN)");
@@ -504,7 +506,7 @@ Components components_from_json(const Json& doc) {
     }
   }
 
-  const Json& comps = need(doc, "components", "components-v1");
+  const Json& comps = need(doc, "components", root_path);
   if (!comps.is_array()) bad("components", "expected an array");
   uint64_t total = 0;
   for (const auto& kv : c.context) total = add_ck(total, kv.second, "context");

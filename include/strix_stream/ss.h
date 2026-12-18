@@ -1083,6 +1083,22 @@ SS_API ss_status ss_dg_end_rows(ss_ctx* c, uint32_t rows);
 #define SS_DG_SET_POLICY 1
 SS_API ss_status ss_dg_set_policy(ss_ctx* c, ss_policy policy);
 
+/* Between tokens. Enable routes misses through demand banks (requires
+ * bank_slots >= max_ids). Disable restores the open-time admission mode.
+ * Immediately after end, commit once with distinct accepted cold units
+ * (gated ordinal, unit). Empty commits, disable or starting another token
+ * discard outstanding candidates. Hits still update ordinary recency.
+ * Commit honors keeps, sets no holds and may reread overwritten sources.
+ * Stats count distinct misses per token. reused counts surviving file
+ * payloads promoted from a bank, stage or released landing block.
+ * As with make_resident, completed moves survive a later I/O error. */
+typedef struct ss_dg_admit_stats {
+  uint64_t deferred, committed, discarded, reused;
+} ss_dg_admit_stats;
+SS_API ss_status ss_dg_set_deferred_admit(ss_ctx* ctx, int enable);
+SS_API ss_status ss_dg_commit_admit(ss_ctx* ctx, const ss_dg_unit* units, unsigned n);
+SS_API ss_status ss_dg_get_admit_stats(ss_ctx* ctx, ss_dg_admit_stats* out);
+
 
 /* Multi-location files (docs/design.md §4.4). A model file (the primary) plus stripe copies of some of its chunks on
  * other drives: each extra directory holds "<primary basename>.stripe.json" (tierstream/stripe-v1: chunk size, the

@@ -6,6 +6,7 @@
 #include <map>
 #include <memory>
 #include <sstream>
+#include <string_view>
 
 #include "adapt_sim.hpp"
 #include "errors.hpp"
@@ -16,9 +17,10 @@ namespace adapt {
 
 namespace {
 
-const Json& need(const Json& o, const std::string& k, const std::string& where) {
+const Json& need(const Json& o, std::string_view key, std::string_view where) {
+  const std::string k(key);
   const Json* v = o.find(k);
-  require(v != nullptr, SS_E_INVALID, where + "." + k + " missing");
+  require(v != nullptr, SS_E_INVALID, std::string(where) + "." + k + " missing");
   return *v;
 }
 

@@ -137,6 +137,7 @@ class DeviceTransport final : public DgTransport {
   uint64_t part_bytes(uint32_t p) const override { return x_.part_bytes[p]; }
   char* payload(int32_t slot, uint32_t p) const { return at(arena_[p], uint64_t(slot) * part_bytes(p)); }
   std::function<void(uint32_t, uint32_t, int32_t)> slot_reader;
+  bool stages_payload() const override { return false; }
   void* read_slot_begin(uint32_t key, int32_t, int32_t slot) override {
     if (pool)
       return pool->submit_indexed([this, key, slot](uint32_t w) { slot_reader(w + 1, key, slot); }, false, unit_bytes);
@@ -870,7 +871,31 @@ class DeviceDgCtx final : public DgCtx {
     core_->set_range_uploads(steps_.any_held());
   }
 
-  void set_matrix_callback(uint64_t bytes, ts_dg_matrix_callback callback, void* user) override {
+  void deferred(int enable) override {
+    require_boundary();
+    require(enable == 0 || enable == 1, SS_E_INVALID, "invalid deferred mode");
+    core_->set_deferred(enable != 0);
+  }
+  void admit_stats(ts_dg_admit_stats* out) override {
+    require_boundary();
+    require(out, SS_E_INVALID, "null admission stats");
+    *out = core_->admit_stats();
+  }
+  void commit_admit(const ts_dg_unit* ids, unsigned n) override {
+    require_boundary();
+    try {
+      core_->commit_admit(ids, n, steps_.protect());
+    } catch (...) {
+      if (core_->poisoned()) poisoned_ = true;
+      else fold(false);
+      throw;
+    }
+    fold(false);
+  }
+
+  void set_matrix_callback(uint64_t bytes, ts_dg_matrix_callback callback, void* user,
+                           std::vector<ts_dg_matrix_span> spans, unsigned early) override {
+    if (early) bytes = dg_validate_spans(spans, early, x_.unit_bytes);
     require(!in_token_ && (!callback || (x_.L && x_.landing_chunk && transport_->pool &&
             bytes && bytes < x_.unit_bytes)), SS_E_INVALID, "matrix readiness needs chunked landings and a valid prefix");
     require(!device_busy_ && dg_load_acquire(m_.done) == seq_ && dg_load_acquire(m_.began) == seq_,
@@ -880,22 +905,29 @@ class DeviceDgCtx final : public DgCtx {
             "matrix readiness requires terminal ownership");
     // A cut inside a part must not duplicate a direct sector or split
     // a stripe that must be verified as one piece.
-    if (callback) for (int layer : x_.gated) {
-      const auto& l = d_.layers[size_t(layer)];
-      uint64_t cut = bytes;
-      for (const auto& p : l.parts) {
-        if (cut == p.bytes) break;
-        if (cut < p.bytes) {
-          const auto& f = *files_[size_t(p.source)];
-          const auto al = f.alignment(d_.sources[size_t(p.source)].align);
-          require(!f.verify_grid() && (!f.direct() || ((p.offset + cut) % al == 0 &&
-                  (l.n_units == 1 || p.stride % al == 0))), SS_E_INVALID,
-                  "matrix prefix must respect direct I/O and verified part boundaries");
-          break;
+    auto check_cut = [&](uint64_t offset) {
+      if (!offset) return;
+      for (int layer : x_.gated) {
+        const auto& l = d_.layers[size_t(layer)];
+        uint64_t cut = offset;
+        for (const auto& p : l.parts) {
+          if (cut == p.bytes) break;
+          if (cut < p.bytes) {
+            const auto& f = *files_[size_t(p.source)];
+            const auto al = f.alignment(d_.sources[size_t(p.source)].align);
+            require(!f.verify_grid() && (!f.direct() || ((p.offset + cut) % al == 0 &&
+                    (l.n_units == 1 || p.stride % al == 0))), SS_E_INVALID,
+                    "matrix prefix must respect direct I/O and verified part boundaries");
+            break;
+          }
+          cut -= p.bytes;
         }
-        cut -= p.bytes;
       }
-    }
+    };
+    if (early) {
+      for (auto s : spans) check_cut(s.offset);
+    } else if (callback) check_cut(bytes);
+    matrix_spans = std::move(spans);
     gate_up_bytes = bytes;
     matrix_callback = callback;
     matrix_user = user;
@@ -2327,6 +2359,7 @@ class DeviceDgCtx final : public DgCtx {
           if (matrix_callback) {
             require(matrix_generation != UINT64_MAX, SS_E_BACKEND, "matrix generation exhausted");
             c->matrix.reset(new DgMatrixRead{++matrix_generation, gate_up_bytes, matrix_callback, matrix_user});
+            c->matrix->spans = matrix_spans;
           }
           const Layer& l = d_.layers[size_t(c->layer)];
           c->hash = o_.verify_hash && !l.hash.empty();
