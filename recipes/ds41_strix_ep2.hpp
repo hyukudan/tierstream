@@ -35,9 +35,9 @@ inline ts_status plan(const ts_desc* d, uint32_t rank, uint32_t max_rows, uint64
   auto& b = r.budget;
   ts_budget_defaults(&b);
   b.device_bytes = std::min(free_uma, 98 * GiB);
-  // The 2 GiB reserve below includes reset, readers and controls. Leave
-  // room inside that reserve for dg_layout to charge them at open.
-  b.margin_gib = 2 - double(unit_bytes + (1 << 20)) / GiB;
+  // The 2 GiB reserve below includes reset, up to five landing slots,
+  // readers and controls. Leave room for dg_layout to charge them at open.
+  b.margin_gib = 2 - double(6 * unit_bytes + (1 << 20)) / GiB;
   b.margin_fraction = 0;
   b.host_pinned_bytes = 0;
   b.tier_mode = TS_TIER_MODE_INCLUSIVE;
