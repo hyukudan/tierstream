@@ -232,3 +232,5 @@ ss.h-sha256 a9ba265c022bfb5c2f82350ba2e15bbed64930720e23f9735338766b2bed394b
 ss.h-sha256 1815a272c0ffe049cfaf5f5185d4800def8f1197597c32b8cd2b93816fbeafe3
 # Async landing prefetch (additive ss_dg_prefetch_landings and SS_DG_PREFETCH_LANDINGS)
 ss.h-sha256 ed740461198fc8eb3e5de6b1580ab2538875be4df435b4c3f917364301ec3ea2
+# DG measurement capture (additive: ss_dg_capture_bind, includes ss_capture.h; no structure changes)
+ss.h-sha256 9a044cb99d0e9138737e9a4fdeaa4a2cb372bf335c34f9cb1ab20164be8e1fed
