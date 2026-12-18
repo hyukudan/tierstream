@@ -5815,6 +5815,63 @@ TEST(dg_round_counts_and_seeds) {
   CHECK(r.v.what.empty());
 }
 
+TEST(spec_deferred_admit_alias) {
+  // Layer 2 overwrites layer 0's bank slot. Only the longer staging ring
+  // still has its bytes. In either case the device must receive key 10.
+  const auto disk = disk_flags(72, 8, 8);
+  for (uint32_t stages : {2u, 4u}) {
+    ResRig r({24, 24, 24}, 8, 1, 1, false, &disk, 0, 7, 0,
+             [=](DgConfig& c) { c.disk_staging = stages; });
+    r.core->set_deferred(true);
+    r.token({{10}, {12}, {9}}, all_run(3), {});
+    const auto reads = r.t->reads();
+    ts_dg_unit accepted[] = {{0, 10}, {2, 9}};
+    r.core->commit_admit(accepted, 2, {});
+    CHECK_EQ(r.t->reads() - reads, uint64_t(stages == 2));
+    CHECK(r.core->slot_of(10) >= 0 && r.core->slot_of(57) >= 0);
+    r.verify();
+    CHECK(r.v.what.empty());
+  }
+}
+
+TEST(spec_deferred_admit) {
+  const auto disk = disk_flags(72, 24, 28);
+  for (bool scored : {false, true}) {
+    ResRig r({24, 24, 24}, 24, 1, 1, scored, &disk, 4);
+    r.t->set_async_reads(true, 2);
+    auto& core = *r.core;
+    core.set_deferred(true);
+    const auto initial = homes(core);
+    r.token({{0}, {4, 5, 6}, {0, 1, 2, 3, 4, 5}}, all_run(3), {});
+    CHECK(homes(core) == initial);
+    const auto reads = r.t->reads();
+    ts_dg_unit accepted[] = {{1, 4}, {2, 0}};
+    ts_dg_unit duplicate[] = {{1, 4}, {1, 4}};
+    try {
+      core.commit_admit(duplicate, 2, {});
+      CHECK(false);
+    } catch (const ts::Error& e) { CHECK(e.status() == SS_E_INVALID); }
+    core.commit_admit(accepted, 2, {0});
+    CHECK_EQ(r.t->reads(), reads);
+    CHECK(core.slot_of(28) >= 0 && core.slot_of(48) >= 0);
+    CHECK_EQ(core.admit_stats().reused, 2u);
+    const auto warm = homes(core);
+    for (unsigned i = 0; i < 64; ++i) {
+      const auto before = core.stats().misses;
+      r.token({{0}, {4}, {0, 1, 2, 3, 4, 5, 6 + i%18}}, all_run(3), {});
+      CHECK_EQ(core.stats().misses - before, 6u);
+      core.commit_admit(nullptr, 0, {});
+      CHECK(homes(core) == warm);
+      r.verify();
+    }
+    CHECK_EQ(core.admit_stats().committed, 2u);
+    CHECK_EQ(core.admit_stats().discarded, 7u + 64u*6);
+    CHECK_EQ(core.stats().evicted, 0u);
+    core.set_deferred(false);
+    CHECK(r.v.what.empty());
+  }
+}
+
 // dg_no_admit: every demand miss is served through a bank slot (the bytes the cache without it reads), released at
 // the boundary with every home unchanged (no admission, no prefetch, no eviction); too few bank slots are refused at
 // construction; with rounds the placement converges to the hot set and the misses fall.

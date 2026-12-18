@@ -1598,6 +1598,121 @@ TEST(dg_pf_legacy_env) {
   set(nullptr);
 }
 
+TEST(ordered_gateup_spans) {
+  constexpr size_t M = 6u << 20;
+  const std::vector<ts_dg_matrix_span> spans{{0, M}, {2*M, M}, {M, M}};
+  CHECK_EQ(ts::dg_validate_spans(spans, 2, 3*M), 2*M);
+  for (auto bad : std::vector<ts_dg_matrix_span>{{M, 0}, {0, M}, {M, M-1}, {M, UINT64_MAX}}) {
+    try {
+      ts::dg_validate_spans({spans[0], spans[1], bad}, 2, 3*M);
+      CHECK(false);
+    } catch (const ts::Error& e) { CHECK(e.status() == SS_E_INVALID); }
+  }
+  ChunkFile cf("ts-ordered-spans");
+  auto& parts = cf.d.layers[0].parts;
+  parts.resize(1);
+  parts[0].offset = 0;
+  parts[0].bytes = parts[0].stride = cf.d.layers[0].unit_bytes = 3*M;
+  std::vector<char> src(3*M);
+  for (size_t i = 0; i < src.size(); ++i) src[i] = char((i % 251) + i/M);
+  {
+    std::ofstream file(cf.d.sources[0].path, std::ios::binary);
+    file.write(src.data(), std::streamsize(src.size()));
+  }
+  const auto hash = ts::xxh64(src.data(), src.size());
+  ts::DgBounce out(3*M, 4096), bounce(M, 4096);
+  using Clock = std::chrono::steady_clock;
+  struct Events {
+    const char* src;
+    unsigned early = 0, full = 0, waits = 0;
+    Clock::time_point at{};
+  };
+  auto notify = [](void* arg, int, int, uint64_t, unsigned mask, const void* ptr, uint64_t n) {
+    auto& e = *static_cast<Events*>(arg);
+    auto host = static_cast<const char*>(ptr);
+    if (mask == DG_READY_GATE_UP) {
+      e.at = Clock::now();
+      ++e.early;
+      CHECK_EQ(n, 2*M);
+      CHECK(!std::memcmp(host, e.src, M));
+      CHECK(!std::memcmp(host+2*M, e.src+2*M, M));
+      CHECK(host[M] == char(-1) && host[2*M-1] == char(-1));
+      return ts_dg_fence{[](void* p) { ++static_cast<Events*>(p)->waits; }, arg};
+    }
+    ++e.full;
+    CHECK_EQ(mask, unsigned(DG_READY_FULL));
+    CHECK_EQ(n, 3*M);
+    CHECK(!std::memcmp(host, e.src, n));
+    return ts_dg_fence{};
+  };
+  for (bool direct : {false, true}) {
+    auto files = cf.open(direct);
+    for (int mode = 0; mode < 3; ++mode) {
+      Events e{src.data()};
+      std::memset(out.p, -1, 3*M);
+      auto c = std::make_shared<ts::DgUnitChunks>();
+      c->dst = out.p;
+      c->chunk = 3*M;
+      c->hash = true;
+      const uint64_t expected = hash ^ uint64_t(mode == 1);
+      c->expected_hash = &expected;
+      c->matrix.reset(new ts::DgMatrixRead{1, 2*M, notify, &e});
+      c->matrix->spans = spans;
+      ts::DgReadPool pool(1, 2, true, 1);
+      Gate entered, resume;
+      auto job = pool.submit_steps([&, c](uint32_t) {
+        if (mode == 2 && c->done == 2*M) {
+          entered.release();
+          resume.wait();
+        }
+        return ts::dg_read_unit_chunk(cf.d, files, *c, bounce.p, bounce.bytes, nullptr);
+      }, 3*M);
+      c.reset();
+      if (mode == 2) {
+        entered.wait();
+        pool.abort(job);
+        resume.release();
+      }
+      ts::DgReadPool::End end{};
+      try {
+        pool.wait(job, &end, false);
+        CHECK(mode != 1);
+        CHECK(end.aborted == (mode == 2));
+      } catch (const ts::Error& ex) { CHECK(mode == 1 && ex.status() == SS_E_HASH); }
+      CHECK_EQ(e.early, 1u);
+      CHECK_EQ(e.full, unsigned(mode == 0));
+      CHECK_EQ(e.waits, 1u);
+    }
+    if (!direct || !files[0]->direct()) continue;
+    // Rotate one large read, three sequential chunks and three ordered chunks. Wall time is diagnostic, never a CI threshold.
+    std::vector<double> whole, baseline, ordered, ratio;
+    for (int i = 0; i < 48; ++i) {
+      ts::DgUnitChunks c;
+      c.dst = out.p;
+      const int mode = i % 3;
+      c.chunk = mode ? M : 3*M;
+      Events e{src.data()};
+      if (mode == 2) {
+        c.matrix.reset(new ts::DgMatrixRead{1, 2*M,
+          [](void* arg, int, int, uint64_t, unsigned mask, const void*, uint64_t) {
+            if (mask == DG_READY_GATE_UP) static_cast<Events*>(arg)->at = Clock::now();
+            return ts_dg_fence{};
+          }, &e});
+        c.matrix->spans = spans;
+      }
+      const auto start = Clock::now();
+      while (ts::dg_read_unit_chunk(cf.d, files, c, bounce.p, bounce.bytes, nullptr)) {}
+      const double ms = std::chrono::duration<double, std::milli>(Clock::now()-start).count();
+      if (i < 3) continue;
+      (mode == 2 ? ordered : mode ? baseline : whole).push_back(ms);
+      if (mode == 2) ratio.push_back(std::chrono::duration<double, std::milli>(e.at-start).count()/ms);
+    }
+    auto median = [](std::vector<double>& v) { std::sort(v.begin(), v.end()); return v[v.size()/2]; };
+    std::printf("18 MiB direct median whole %.3f sequential %.3f ordered %.3f ms early %.2f%%\n",
+                median(whole), median(baseline), median(ordered), median(ratio)*100);
+  }
+}
+
 TEST(dg_matrix_prefix_generation_and_fences) {
   ChunkFile cf("ts-matrix-prefix");
   auto files = cf.open(false);

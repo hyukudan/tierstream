@@ -774,6 +774,7 @@ void DgCore::enqueue_landing(uint32_t k) {
   try {
     const auto distance = (gated_of(k) + gated() - current_layer_) % gated();
     ReadScope advice({ReadClass::Hint, ReadClock::now() + std::chrono::milliseconds(distance)});
+    if (spec_mode_) cached_lands_[size_t(l)] = kNone;
     h = t_->read_landing_begin(k, land_block(l));
   } catch (...) {  // advice: nothing begun, the block stays free, the key in its file
     if (hotpin()) x.landing_error = std::current_exception();
@@ -1518,6 +1519,7 @@ void DgCore::begin_token(uint32_t seq, const std::vector<uint8_t>* run) {
           "device-gated: the cache failed (a reset or a make_resident); close the poisoned context");
   require(!run || run->size() == gated(), SS_E_INVALID, "device-gated: the exported layers do not cover the gated layers");
   enter();
+  if (spec_mode_) discard_candidates();
   if (run) std::copy(run->begin(), run->end(), run_.begin());
   else std::fill(run_.begin(), run_.end(), uint8_t(1));
   if (c_.scored) {  // the token's epoch (the first is 1); one token cannot push more than 2^40 stamps
@@ -1741,6 +1743,7 @@ bool DgCore::fetch_impl(uint32_t g, uint32_t unit, bool prefetch, bool budgeted,
       if (stage < 0) stage = take_stage();
       const auto t0 = std::chrono::steady_clock::now();
       ReadScope request({prefetch ? ReadClass::Hint : ReadClass::Demand, ReadClock::now()});
+      if (spec_mode_ && t_->stages_payload()) cached_stages_[uint32_t(stage) - c_.blocks] = k;
       h = t_->read_slot_begin(k, stage, slot);
       st_.disk_read_ns += uint64_t(
           std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
@@ -1768,6 +1771,7 @@ bool DgCore::fetch_impl(uint32_t g, uint32_t unit, bool prefetch, bool budgeted,
       if (filter && x.block >= 0) ++st_.ram_promotions;
     }
     const auto lane = t_->demand_stream();
+    if (spec_mode_) cached_lands_[size_t(x.land)] = k;
     copy_in(lane, k, slot, land_block(x.land));
     void* ev = event();
     try {
@@ -1818,6 +1822,13 @@ bool DgCore::fetch_impl(uint32_t g, uint32_t unit, bool prefetch, bool budgeted,
   }
   if (bank) {
     x.home = Home::Bank;
+    if (spec_mode_) {
+      cached_banks_[size_t(slot) - bank_first_] = k;
+      if (!candidates_[k]) {
+        candidates_[k] = 1;
+        ++admit_.deferred;
+      }
+    }
     bank_key_[size_t(slot) - bank_first_] = k;
     banked_.push_back(k);
     ++st_.bank_serves;
@@ -1877,6 +1888,7 @@ void DgCore::use(uint32_t g, uint32_t unit, bool was_miss) {
       ++st_.miss_layers;
     }
   }
+  if (spec_mode_ && candidates_[k]) return;  // no frequency credit for draft misses
   if (c_.scored && x.demand_epoch != epoch_) {
     // A real re-miss within 32 steps earns one extra demand of protection.
     const bool ghost = was_miss && x.dropped_epoch && epoch_ - x.dropped_epoch <= frequency_interval_ / 4;
@@ -3001,20 +3013,69 @@ void DgCore::promote_prompt(uint32_t g, const std::vector<uint32_t>& ids, const 
   }
 }
 
+void DgCore::discard_candidates() {
+  admit_.discarded = admit_.deferred - admit_.committed;
+  std::fill(candidates_.begin(), candidates_.end(), uint8_t(0));
+  std::fill(cached_banks_.begin(), cached_banks_.end(), kNone);
+  std::fill(cached_stages_.begin(), cached_stages_.end(), kNone);
+  std::fill(cached_lands_.begin(), cached_lands_.end(), kNone);
+}
+
+void DgCore::set_deferred(bool enable) {
+  if (enable == spec_mode_) return;
+  if (enable) {
+    require(c_.bank_slots >= c_.max_ids, SS_E_CAPACITY, "deferred admission needs full demand banks");
+    require(!c_.prefill_ring, SS_E_UNSUPPORTED, "deferred admission needs persistent decode slots");
+    candidates_.resize(keys_);
+    cached_banks_.resize(bank_key_.size());
+    cached_stages_.resize(stage_ev_.size());
+    cached_lands_.resize(land_owner_.size());
+    original_no_admit_ = c_.no_admit;
+  }
+  discard_candidates();
+  spec_mode_ = enable;
+  c_.no_admit = enable || original_no_admit_;
+}
+
+void DgCore::commit_admit(const ts_dg_unit* ids, unsigned n, const std::vector<uint32_t>& kept) {
+  require(!reset_failed_, SS_E_BACKEND, "deferred admission: poisoned cache");
+  require(spec_mode_ && (!n || ids) && n <= keys_ && !leased(), SS_E_INVALID, "invalid admission request");
+  std::vector<uint32_t> accepted;
+  for (unsigned i = 0; i < n; ++i) {
+    const auto g = uint32_t(ids[i].gated), u = uint32_t(ids[i].unit);
+    require(g < gated() && u < units(g) && candidates_[key(g, u)], SS_E_INVALID, "expected a deferred miss");
+    accepted.push_back(key(g, u));
+  }
+  if (n) {
+    // All layers share a single capacity check, protected set and table upload.
+    place_units(kNone, accepted, kept);
+  }
+  discard_candidates();
+}
+
 // ss_dg_make_resident (dg_core.hpp). Every refusal comes before any action; the rest is synchronous: every copy landed
 // and the table is uploaded when it returns. A victim's slot is taken only after its write-back landed (kD2h synced), a
 // copy's source block is freed only after kDem is synced, a staging buffer is reused only after its last copy's event.
 DgCore::ResidentResult DgCore::make_resident(uint32_t g, const std::vector<uint32_t>& ids,
                                              const std::vector<uint32_t>& other_kept) {
-  const auto t0 = std::chrono::steady_clock::now();
   require(!reset_failed_, SS_E_BACKEND,
           "device-gated: the cache failed (a reset or a make_resident); close the poisoned context");
   require(g < gated(), SS_E_INVALID, "ss_dg_make_resident: gated layer out of range");
+  if (spec_mode_) discard_candidates();
+  return place_units(g, ids, other_kept);
+}
+
+// kNone denotes a cross-layer admission batch of already validated global keys.
+DgCore::ResidentResult DgCore::place_units(uint32_t g, const std::vector<uint32_t>& ids,
+                                           const std::vector<uint32_t>& other_kept) {
+  const bool spec = g == kNone;
+  auto resolve = [&](uint32_t u) { return spec ? u : key(g, u); };
+  const auto t0 = std::chrono::steady_clock::now();
   std::vector<uint8_t> want(keys_, 0), other(keys_, 0);
   for (uint32_t u : ids) {
-    require(u < units(g), SS_E_INVALID, "ss_dg_make_resident: id out of range");
-    require(!want[key(g, u)], SS_E_INVALID, "ss_dg_make_resident: duplicate id " + std::to_string(u));
-    want[key(g, u)] = 1;
+    require(spec || u < units(g), SS_E_INVALID, "ss_dg_make_resident: id out of range");
+    require(!want[resolve(u)], SS_E_INVALID, "ss_dg_make_resident: duplicate id " + std::to_string(u));
+    want[resolve(u)] = 1;
   }
   size_t n_other = 0;
   for (uint32_t k = 0; k < fixed_.size(); ++k)
@@ -3066,7 +3127,7 @@ DgCore::ResidentResult DgCore::make_resident(uint32_t g, const std::vector<uint3
   try {
     drain_pending();
     for (auto it = ids.rbegin(); it != ids.rend(); ++it) {
-      const auto& x = e_[key(g, *it)];
+      const auto& x = e_[resolve(*it)];
       if (x.home == Home::Landing) t_->promote_read(landing_[x.landing_index].handle);
     }
     drain_copies();
@@ -3081,7 +3142,7 @@ DgCore::ResidentResult DgCore::make_resident(uint32_t g, const std::vector<uint3
   res_victims_.clear();
   std::vector<uint32_t> in;  // the units to copy in, in the caller's order
   for (uint32_t u : ids) {
-    const uint32_t k = key(g, u);
+    const uint32_t k = resolve(u);
     Entry& x = e_[k];
     if (x.home == Home::Coming) {  // a prior prefetch (its copy landed: kPf synced): admitted now, never reverted
       st_.useful_pred_bytes += x.prediction_bytes;
@@ -3098,6 +3159,18 @@ DgCore::ResidentResult DgCore::make_resident(uint32_t g, const std::vector<uint3
     } else if (x.home != Home::Device) {
       in.push_back(k);
     }
+  }
+
+  // Consume surviving sources before fallback file reads can overwrite staging.
+  std::unordered_map<uint32_t, int32_t> bank, host;
+  if (spec) {
+    for (size_t i = 0; i < cached_banks_.size(); ++i)
+      if (cached_banks_[i] != kNone) bank[cached_banks_[i]] = int32_t(bank_first_ + i);
+    for (size_t i = 0; i < cached_stages_.size(); ++i)
+      if (cached_stages_[i] != kNone) host[cached_stages_[i]] = int32_t(c_.blocks + i);
+    for (size_t i = 0; i < cached_lands_.size(); ++i)
+      if (cached_lands_[i] != kNone) host[cached_lands_[i]] = land_block(int32_t(i));
+    std::stable_partition(in.begin(), in.end(), [&](uint32_t k) { return bank.count(k) || host.count(k); });
   }
   auto eligible = [&](uint32_t k) {
     const Entry& x = e_[k];
@@ -3163,6 +3236,15 @@ DgCore::ResidentResult DgCore::make_resident(uint32_t g, const std::vector<uint3
     x.prefill = c_.prefill_ring;
     recent.done[in_pos.at(k)] = 1;  // the most recent, at the call's exit
     ++on_device_;
+    if (spec) {
+      if (c_.scored && x.demand_epoch != epoch_) {
+        x.hits = uint16_t(std::min(65535u, frequency(k) + 1));
+        x.dropped_epoch = 0;
+      }
+      x.demand_epoch = c_.scored ? epoch_ : st_.tokens;
+      candidates_[k] = 0;
+      ++admit_.committed;
+    }
     ++r.copied;
   };
   auto transfer = [&](uint32_t k, int32_t slot, int32_t src) {  // the copy and the entry, or nothing owned changes
@@ -3316,6 +3398,22 @@ DgCore::ResidentResult DgCore::make_resident(uint32_t g, const std::vector<uint3
         commit(k, slot);
         continue;
       }
+      if (spec && (bank.count(k) || host.count(k))) {
+        if (bank.count(k)) {
+          try {
+            t_->d2d(bank.at(k), slot);
+            write_entry(DgTransport::kDem, k, slot);
+          } catch (...) {
+            free_slots_.push_back(slot);
+            throw;
+          }
+        } else transfer(k, slot, host.at(k));
+        --on_file_;
+        commit(k, slot);
+        ++admit_.reused;
+        ++next;
+        continue;
+      }
       // its file, through the next staging buffer (its last copy landed first). The queue depth: the reads that
       // already finished end first (any position), then the oldest; a read still holding the next staging buffer ends
       // before the buffer is reused (only after out-of-order ends: in order, depth <= staging never meets one).
@@ -3328,6 +3426,10 @@ DgCore::ResidentResult DgCore::make_resident(uint32_t g, const std::vector<uint3
         if (reads.size() >= depth) end_read(0);
         const uint32_t i = stage_next_;
         stage_next_ = (i + 1) % c_.disk_staging;
+        if (spec && cached_stages_[i] != kNone) {
+          t_->sync(DgTransport::kDem);
+          cached_stages_[i] = kNone;
+        }
         const int32_t stage = int32_t(c_.blocks + i);
         for (size_t j = 0; j < reads.size(); ++j)
           if (reads[j].stage == stage) {
@@ -3442,6 +3544,7 @@ void DgCore::seed_prompt() {
 // ss_dg_round (dg_core.hpp, docs/design.md §3.10). Every move is synchronous: its copy and its stream synced before the
 // home changes, so a cancellation, a read failure or a device failure finds every unit in exactly one home.
 DgRoundOut DgCore::round(const DgRoundIn& in, const std::vector<uint32_t>& kept_keys) {
+  if (spec_mode_) discard_candidates();
   const auto t0 = std::chrono::steady_clock::now();
   // in progress from here: a cancellation from now on stops this round (none is lost before the drain below); idle
   // again on every exit, so a later cancellation between rounds has no effect
@@ -3906,6 +4009,7 @@ bool DgCore::same_open_state(const DgCore& b) const {
 }
 
 void DgCore::reset_open() {
+  if (spec_mode_) discard_candidates();
   require(!leased(), SS_E_INVALID, "reset: active arena lease");
   require(!reset_failed_, SS_E_BACKEND,
           "device-gated: the cache failed (a reset or a make_resident); close the poisoned context");

@@ -23,7 +23,12 @@ class DgCtx {
   uint64_t gate_up_bytes = 0, matrix_generation = 0;
   ts_dg_matrix_callback matrix_callback = nullptr;
   void* matrix_user = nullptr;
-  virtual void set_matrix_callback(uint64_t, ts_dg_matrix_callback, void*) = 0;
+  std::vector<ts_dg_matrix_span> matrix_spans;
+  virtual void set_matrix_callback(uint64_t, ts_dg_matrix_callback, void*,
+                                   std::vector<ts_dg_matrix_span> = {}, unsigned = 0) = 0;
+  virtual void deferred(int) = 0;
+  virtual void commit_admit(const ts_dg_unit*, unsigned) = 0;
+  virtual void admit_stats(ts_dg_admit_stats*) = 0;
   virtual ~DgCtx() = default;
   virtual const DgLayout& layout() const = 0;
   virtual bool poisoned() const = 0;

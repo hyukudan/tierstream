@@ -87,6 +87,9 @@ ss_status ts_recipe_plan(const ss_recipe* r, const char* route, const char* set,
 ss_status ts_dg_reset_open(ss_ctx* c) { return ss_dg_reset_open(c); }
 ss_status ts_dg_end_rows(ss_ctx* c, uint32_t rows) { return ss_dg_end_rows(c, rows); }
 ss_status ts_dg_set_policy(ss_ctx* c, ss_policy policy) { return ss_dg_set_policy(c, policy); }
+ss_status ts_dg_set_deferred_admit(ss_ctx* ctx, int enable) { return ss_dg_set_deferred_admit(ctx, enable); }
+ss_status ts_dg_commit_admit(ss_ctx* ctx, const ss_dg_unit* units, unsigned n) { return ss_dg_commit_admit(ctx, units, n); }
+ss_status ts_dg_get_admit_stats(ss_ctx* ctx, ss_dg_admit_stats* out) { return ss_dg_get_admit_stats(ctx, out); }
 void ts_mfile_options_defaults_sized(ss_mfile_options* o, uint32_t size) { ss_mfile_options_defaults_sized(o, size); }
 ss_status ts_mfile_open(const char* primary, const char* weight_dirs, const ss_mfile_options* opt, ss_mfile** out) { return ss_mfile_open(primary, weight_dirs, opt, out); }
 void ts_mfile_close(ss_mfile* f) { ss_mfile_close(f); }

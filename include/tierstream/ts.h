@@ -32,6 +32,7 @@ typedef ss_devprof_info ts_devprof_info;
 typedef ss_devprof_piece_in ts_devprof_piece_in;
 typedef ss_devprof_topology_in ts_devprof_topology_in;
 typedef ss_devprof_topology_out ts_devprof_topology_out;
+typedef ss_dg_admit_stats ts_dg_admit_stats;
 typedef ss_dg_boundary_timeline ts_dg_boundary_timeline;
 typedef ss_dg_device_view ts_dg_device_view;
 typedef ss_dg_layer_timeline ts_dg_layer_timeline;
@@ -260,6 +261,9 @@ TS_API ss_status ts_recipe_plan(const ss_recipe* r, const char* route, const cha
 TS_API ss_status ts_dg_reset_open(ss_ctx* c);
 TS_API ss_status ts_dg_end_rows(ss_ctx* c, uint32_t rows);
 TS_API ss_status ts_dg_set_policy(ss_ctx* c, ss_policy policy);
+TS_API ss_status ts_dg_set_deferred_admit(ss_ctx* ctx, int enable);
+TS_API ss_status ts_dg_commit_admit(ss_ctx* ctx, const ss_dg_unit* units, unsigned n);
+TS_API ss_status ts_dg_get_admit_stats(ss_ctx* ctx, ss_dg_admit_stats* out);
 TS_API void ts_mfile_options_defaults_sized(ss_mfile_options* o, uint32_t size);
 TS_API ss_status ts_mfile_open(const char* primary, const char* weight_dirs, const ss_mfile_options* opt, ss_mfile** out);
 TS_API void ts_mfile_close(ss_mfile* f);

@@ -499,6 +499,15 @@ between tokens, within a budget the engine chooses.
   bank holds `dg_max_ids` slots and a layer has at most that many distinct misses, so both banks and the guard (the
   existing ring rule) always suffice; `ss_open` names that count when the ring is short (`SS_E_CAPACITY`), and the
   core refuses a configuration with fewer bank slots than `max_ids`.
+- **Accepted-only decode.** Between tokens call `ts_dg_set_deferred_admit(ctx, 1)` to use the bank path above.
+  Immediately after each verification token ends, submit distinct accepted cold IDs as
+  `ts_dg_commit_admit(ctx, ids, n)`. Each `ts_dg_unit` uses a gated ordinal and a unit index. Pass
+  `NULL, 0` to discard all. One placement protects the entire accepted set and existing keeps without creating
+  any holds. It uses surviving bank, staging, landing or pinned bytes first. An overwritten file payload can
+  require another read. No extra unit storage is reserved. The next token, reset, placement round,
+  make-resident call or disable expires pending candidates. Hits still affect recency. Disable with
+  `ts_dg_set_deferred_admit(ctx, 0)` to restore the open-time mode. Transient prefill rings are unsupported.
+  `ts_dg_get_admit_stats` reports cumulative distinct misses per token, commits, discards and file payload reuse.
 - **Gates (CPU).** Seeded rankings check the exact moves, hysteresis (9 against 10 does not move), decay without
   exports (no churn), `max_units`, `budget_bytes`, kept units, a device below its share, clean-copy demotions, and the
   three-tier write-back / drop / read paths with synchronous and overlapped reads. A randomized oracle runs a cache
@@ -649,6 +658,13 @@ file bytes into host RAM while earlier layers compute, without touching the GPU'
   them (at most `dg_disk_queue - 1`); between two chunks, with a demand read queued that no idle reader takes, it gives
   its reader to that read and resumes later with its progress kept (`landing_yields`). Ending one makes it a demand: it
   runs to its end and never yields again.
+- **Ordered matrix readiness.** Register between tokens with `tierstream/dg_matrix.h`. For three aligned
+  matrices of size M in gate, down, up order, pass early spans `{{0, M}, {2*M, M}}` and late span
+  `{M, M}` to `ts_dg_set_matrix_spans`. Offsets refer to concatenated logical parts. The callback receives
+  the base pointer and a byte count of 2M at `DG_READY_GATE_UP`. Only the two early ranges are readable.
+  Ordered reads hash the completed buffer in logical order before `DG_READY_FULL`. Discard provisional
+  work if FULL never arrives. Each returned fence must cover all asynchronous uses of that notification.
+  The original prefix setter still handles contiguous layouts and unregisters either mode with a null callback.
 - **Unit state.** `Landing` (read in flight) and `Landed` hold the landing block, no slot, no block, no entry; the
   permanent home stays the file (`file_units()` counts them, as the shadow tally does). A landing never takes a slot,
   evicts or writes back; boundaries, victims, rounds and the pinned tier never see it.

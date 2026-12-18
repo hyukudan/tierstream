@@ -1002,6 +1002,27 @@ ss_status ss_dg_reset_open(ss_ctx* c) {
 ss_status ss_dg_keep(ss_ctx* c, int g, const int32_t* ids, int n) {
   return ctx_guard(c, [&] { dg_ctx(c, "ss_dg_keep").keep(g, ids, n); });
 }
+ss_status ss_dg_set_deferred_admit(ss_ctx* c, int enable) {
+  return ctx_guard(c, [&] { dg_ctx(c, "ss_dg_set_deferred_admit").deferred(enable); });
+}
+ss_status ss_dg_commit_admit(ss_ctx* c, const ss_dg_unit* units, unsigned n) {
+  return ctx_guard(c, [&] { dg_ctx(c, "ss_dg_commit_admit").commit_admit(units, n); });
+}
+ss_status ss_dg_get_admit_stats(ss_ctx* c, ss_dg_admit_stats* out) {
+  return ctx_guard(c, [&] { dg_ctx(c, "ss_dg_get_admit_stats").admit_stats(out); });
+}
+ss_status ts_dg_set_matrix_spans(ss_ctx* c, const ts_dg_matrix_span* early, unsigned ne,
+                                 const ts_dg_matrix_span* late, unsigned nl,
+                                 ts_dg_matrix_callback callback, void* user) {
+  return ctx_guard(c, [&] {
+    auto& dg = dg_ctx(c, "ts_dg_set_matrix_spans");
+    ts::require(callback && early && ne && late && nl && uint64_t(ne) + nl <= dg.layout().unit_bytes,
+                SS_E_INVALID, "invalid matrix spans");
+    std::vector<ts_dg_matrix_span> spans(early, early + ne);
+    spans.insert(spans.end(), late, late + nl);
+    dg.set_matrix_callback(0, callback, user, std::move(spans), ne);
+  });
+}
 ss_status ts_dg_set_matrix_callback(ss_ctx* c, uint64_t bytes, ts_dg_matrix_callback callback, void* user) {
   return ctx_guard(c, [&] { dg_ctx(c, "ts_dg_set_matrix_callback").set_matrix_callback(bytes, callback, user); });
 }

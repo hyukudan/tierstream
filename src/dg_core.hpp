@@ -13,6 +13,7 @@
 #include <stdexcept>
 #include <cstdint>
 
+#include "tierstream/ts.h"
 #include "dg_score.hpp"
 #include "strix_stream/ss_capture.h"
 #include <deque>
@@ -105,6 +106,7 @@ class DgTransport {
     return nullptr;
   }
   // UMA may read straight into the reserved slot. Other transports stage as usual.
+  virtual bool stages_payload() const { return true; }
   virtual void* read_slot_begin(uint32_t key, int32_t block, int32_t /*slot*/) {
     return read_unit_begin(key, block);
   }
@@ -527,6 +529,9 @@ class DgCore {
   // key in keep) until free + pending (in flight or deferred) reaches spare_target, uploads the table, then issues the
   // write-backs: the ones still deferred from the last boundary, then this boundary's (or defers these).
   void end_token(const std::vector<uint32_t>& keep, uint32_t rows = 1);
+  void set_deferred(bool enable);
+  void commit_admit(const ts_dg_unit* ids, unsigned n, const std::vector<uint32_t>& kept);
+  ts_dg_admit_stats admit_stats() const { return admit_; }
   void set_policy(uint32_t policy);  // drained, between tokens; resets learning, retains placement / recency
   uint32_t policy() const { return c_.scored ? (c_.scored_auto ? 2u : 1u) : 0u; }
   // Between tokens: HOST keys into free slots (no eviction, no bank), synchronously. Returns how many moved.
@@ -891,6 +896,12 @@ class DgCore {
   DgWinpf open_wp_;
   double open_rate_gbps_ = 30;
   bool open_rate_set_ = false, reset_failed_ = false;
+  void discard_candidates();
+  ResidentResult place_units(uint32_t, const std::vector<uint32_t>&, const std::vector<uint32_t>&);
+  bool spec_mode_ = false, original_no_admit_ = false;
+  ts_dg_admit_stats admit_{};
+  std::vector<uint8_t> candidates_;
+  std::vector<uint32_t> cached_banks_, cached_stages_, cached_lands_;
   DgConfig c_;
   DgTransport* t_;
   std::vector<uint32_t> base_;  // unit_base, n_gated + 1

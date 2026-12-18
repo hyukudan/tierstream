@@ -28,6 +28,15 @@ typedef ts_dg_fence (*ts_dg_matrix_callback)(void* user, int layer, int unit,
     uint64_t generation, unsigned mask, const void* host, uint64_t ready_bytes);
 TS_API ss_status ts_dg_set_matrix_callback(ss_ctx* ctx, uint64_t gate_up_bytes,
                                          ts_dg_matrix_callback callback, void* user);
+/* The two ordered lists must partition the unit exactly. Each nonempty
+ * span uses logical host offsets. Interior cuts obey the prefix rules.
+ * Lists are copied. At GATE_UP only early ranges are readable and ready_bytes
+ * is their SUM. Use the prefix setter with a null callback to unregister. */
+typedef struct ts_dg_matrix_span { uint64_t offset, bytes; } ts_dg_matrix_span;
+TS_API ss_status ts_dg_set_matrix_spans(ss_ctx* ctx,
+    const ts_dg_matrix_span* early, unsigned n_early,
+    const ts_dg_matrix_span* late, unsigned n_late,
+    ts_dg_matrix_callback callback, void* user);
 #ifdef __cplusplus
 }
 #endif

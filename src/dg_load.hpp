@@ -136,14 +136,17 @@ void dg_read_unit(const Desc& d, const std::vector<std::unique_ptr<SourceFile>>&
 // aligned file offsets, the head and tail sectors of an unaligned part are bounced once each, as in one read. hash:
 // the xxh64 of the unit's bytes, fed chunk by chunk as each landed (the parts in order: the digest of dg_read_unit).
 // parallel batching of several parts on one session (dg_read_unit's preadv) is not used: a chunk is one part's.
-// One owner per submission. Steps are serialized, so done is the contiguous
-// prefix even when pieces within a step or different jobs finish in reverse.
+// One owner per submission. done counts bytes in submission order.
+uint64_t dg_validate_spans(const std::vector<ts_dg_matrix_span>& spans, unsigned early, uint64_t total);
 struct DgMatrixRead {
   uint64_t generation, gate_up_bytes;
   ts_dg_matrix_callback notify;
   void* user;
   ts_dg_fence prefix{}, full{};
   unsigned mask = 0;
+  std::vector<ts_dg_matrix_span> spans{};
+  size_t index = 0;
+  uint64_t within = 0;
 
   void publish(int layer, int unit, const char* data, uint64_t done, uint64_t left) {
     if (!mask && done >= gate_up_bytes) {
@@ -240,6 +243,8 @@ class DgDepthCtl {
 // mode remains available (including chunk-boundary yields). Jobs have stable
 // handles until cancel or wait. Promotion splices the queued job in O(1) or
 // refunds a running hint credit without restarting the read.
+enum class DgPublication { Pending, Cancelled, Complete };
+
 class DgReadPool {
  public:
   explicit DgReadPool(uint32_t threads, uint32_t landing_cap = 1, bool reserve = true, uint32_t isolated = 0);
@@ -319,7 +324,12 @@ class DgReadPool {
     uint64_t ns = 0, left = 0;  // left: a chunked read's bytes still to read
     uint32_t yields = 0;
     // landing: in the landing queue or running as a landing read (a wait made it a demand: false)
-    bool done = false, landing = false, started = false, stop = false, aborted = false;
+    bool done = false, landing = false, started = false, aborted = false;
+    std::atomic<DgPublication> publication{DgPublication::Pending};
+    void cancel_publication() {
+      auto pending = DgPublication::Pending;
+      publication.compare_exchange_strong(pending, DgPublication::Cancelled);
+    }
   };
   void work(uint32_t worker);
   void* push(std::unique_ptr<Job> j);

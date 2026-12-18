@@ -2162,6 +2162,37 @@ TEST(dg_arena_borrow_test) {
 }
 
 TEST(dg_cuda_prefetch_landings) {
+  {
+    std::atomic<unsigned> ready{0};
+    Rig r("ordered", 16, 4, 4, 10000, true, [](ss_options& o) {
+      sstest::dg_production_options(o);
+      o.dg_landing_blocks = 16;
+    }, nullptr, true, 64, sstest::dg_production_tiers);
+    if (!r.c) return;
+    auto notify = [](void* arg, int, int, uint64_t, unsigned mask, const void*, uint64_t) {
+      static_cast<std::atomic<unsigned>*>(arg)->fetch_or(mask);
+      return ts_dg_fence{};
+    };
+    const ts_dg_matrix_span early[] = {{0, r.m.gate}, {r.m.gate + r.m.up, r.m.down}};
+    const ts_dg_matrix_span late{r.m.gate, r.m.up};
+    CHECK_EQ(int(ts_dg_set_matrix_spans(r.c, early, 1, &late, 1, notify, &ready)), int(SS_E_INVALID));
+    CHECK_OK(ts_dg_set_matrix_spans(r.c, early, 2, &late, 1, notify, &ready));
+    CHECK_OK(ts_dg_set_deferred_admit(r.c, 1));
+    const int32_t id = 17;
+    for (int g = 0; g < r.m.G; ++g) CHECK_OK(ss_dg_prefetch_landings(r.c, g, &id, 1));
+    CHECK_EQ(r.token(false, false, nullptr, -1, {id}), 0);
+    CHECK_EQ(ready.load(), unsigned(DG_READY_FULL));
+    const ts_dg_unit accepted{r.m.G - 1, id};
+    CHECK_OK(ts_dg_commit_admit(r.c, &accepted, 1));
+    ts_dg_admit_stats stats{};
+    CHECK_OK(ts_dg_get_admit_stats(r.c, &stats));
+    CHECK_EQ(stats.committed, 1u);
+    CHECK_EQ(stats.reused, 1u);
+    CHECK_EQ(stats.discarded + 1, stats.deferred);
+    CHECK_OK(ts_dg_set_deferred_admit(r.c, 0));
+    CHECK_EQ(r.token(false, false, nullptr, -1, {id}), 0);
+    CHECK_OK(ss_test_dg_check(r.c));
+  }
   make_resident_prefill("mkresland", true, true);
   // Real pinned chunks, hashed input, device checksums and retained host
   // copies. Reopen to exercise destruction after permuting the address table.
