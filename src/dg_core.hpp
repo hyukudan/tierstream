@@ -818,6 +818,7 @@ class DgCore {
   void drop_host(uint32_t k, bool count);
   bool drop_host_coldest(const std::vector<uint8_t>* skip = nullptr, bool count = true);
   // dg_clean_evict: a device victim without a free block goes to its file (three-tier), no pinned unit displaced
+  bool clean_victim(uint32_t k, const std::vector<uint8_t>* hold = nullptr);
   bool clean_now() const {
     return c_.disk_tier && (c_.hotpin || (c_.clean_evict && (c_.file_backed || free_blocks_.empty())));
   }

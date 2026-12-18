@@ -243,6 +243,28 @@ void DgCore::to_lower(uint32_t k, bool cold) {
   }
 }
 
+// Reserve a home only for persistent exclusive victims. The caller owns
+// the block until its D2H finishes. Never displace a pending prompt source.
+bool DgCore::clean_victim(uint32_t k, const std::vector<uint8_t>* hold) {
+  const Entry& x = e_[k];
+  if (!hotpin() || !c_.wb_defer || c_.inclusive || !c_.home_blocks ||
+      x.prefill || x.transient || x.block >= 0)
+    return clean_now();
+  if (!free_blocks_.empty()) return false;
+  uint32_t best = frequency(k), victim = kNone;
+  for (uint32_t h = htail_; best && h != kNone; h = e_[h].hprev) {
+    if (hold && (*hold)[h]) continue;
+    const uint32_t score = frequency(h);
+    if (score < best) {
+      best = score;
+      victim = h;
+    }
+  }
+  if (victim == kNone) return true;
+  drop_host(victim, !hold);
+  return false;
+}
+
 // Sample the oldest eligible homes. Ties keep LRU order, and a zero
 // score is already minimal. Held sources cannot participate.
 uint32_t DgCore::coldest_host(const std::vector<uint8_t>* skip) const {
@@ -912,7 +934,7 @@ bool DgCore::evict_other_layer(uint32_t g, uint32_t candidate) {
   }
   // dg_clean_evict (the boundary's accept): with still no free block the victim goes to its file, no pinned unit
   // displaced for a block; else three-tier: RAM -> drop frees a block (no copy)
-  const bool clean = !x.backed && clean_now();
+  const bool clean = !x.backed && clean_victim(v);
   if (!x.backed && !clean && free_blocks_.empty()) drop_host_coldest();
   if (!x.backed && free_blocks_.empty() && !c_.disk_tier) return false;
   const int32_t slot = x.slot;
@@ -2231,17 +2253,7 @@ void DgCore::end_token(const std::vector<uint32_t>& keep, uint32_t rows) {
   };
   auto accept = [&](uint32_t k) {
     Entry& x = e_[k];
-    // Only the deferred copy path admits a warm device victim to exclusive
-    // RAM. Require two recent verified demands, never a speculative boost.
-    bool clean = !x.backed && clean_now();
-    if (clean && filter && c_.wb_defer && !c_.inclusive && c_.home_blocks &&
-        !x.prefill && !x.transient && x.hits >= 2 && epoch_ - x.demand_epoch <= frequency_interval_ / 4) {
-      if (free_blocks_.empty()) {
-        const uint32_t v = coldest_host();
-        if (v != kNone && frequency(k) > frequency(v)) drop_host(v, true);
-      }
-      clean = free_blocks_.empty();
-    }
+    const bool clean = !x.backed && clean_victim(k);
     if (x.backed || clean || (free_blocks_.empty() && !drop_host_coldest() && c_.disk_tier)) {
       // a clean copy (its block is its home again) or, three-tier with no block to free, its file: no copy
       if (x.backed) ++st_.inclusive_drops;
@@ -2919,6 +2931,16 @@ DgCore::ResidentResult DgCore::make_resident(uint32_t g, const std::vector<uint3
   // written-back victim's slot reused, only after the stream that reads it was synced.
   std::vector<int32_t> released;  // source blocks of committed copies on kDem (free once kDem is synced)
   std::vector<int32_t> released_lands;  // the same of landed units' landing blocks
+  // Overlap prompt H2D and file reads with the remaining demotions.
+  // A direct file reader can write the slot, so join before handing it out.
+  std::deque<std::pair<int32_t, void*>> pending_slots;
+  auto release_slot = [&] {
+    const auto [slot, done] = pending_slots.front();
+    t_->event_sync(done);
+    event_pool_.push_back(done);
+    free_slots_.push_back(slot);
+    pending_slots.pop_front();
+  };
   std::vector<int32_t> wb;        // slots of committed write-backs on kD2h (free once kD2h is synced)
   struct Read {
     uint32_t key;
@@ -2970,6 +2992,7 @@ DgCore::ResidentResult DgCore::make_resident(uint32_t g, const std::vector<uint3
     released_lands.clear();
   };
   auto flush_d2h = [&] {
+    while (!pending_slots.empty()) release_slot();
     if (wb.empty()) return;
     t_->sync(DgTransport::kD2h);
     free_slots_.insert(free_slots_.end(), wb.begin(), wb.end());
@@ -3019,8 +3042,8 @@ DgCore::ResidentResult DgCore::make_resident(uint32_t g, const std::vector<uint3
     size_t next = 0, vi = 0;
     while (next < in.size()) {
       // no free slot: evict the next victims (as many as the remaining units need and the blocks allow)
-      const bool evict = free_slots_.empty();
-      while (evict && vi < victims.size() && free_slots_.size() + wb.size() < in.size() - next) {
+      const bool evict = free_slots_.empty() && pending_slots.empty();
+      while (evict && vi < victims.size() && free_slots_.size() + wb.size() + pending_slots.size() < in.size() - next) {
         const uint32_t v = victims[vi];
         Entry& x = e_[v];
         if (!x.backed && free_blocks_.empty() && !released.empty()) {  // the blocks of the copies already enqueued
@@ -3030,7 +3053,7 @@ DgCore::ResidentResult DgCore::make_resident(uint32_t g, const std::vector<uint3
         if (!x.backed && free_blocks_.empty() && !c_.disk_tier) break;  // (two-tier: progress is guaranteed above)
         // a clean copy (its block is its home again) or, three-tier with no block to free (dg_clean_evict: none free),
         // its file: no copy
-        const bool clean = !x.backed && (c_.prefill_ring || clean_now());
+        const bool clean = !x.backed && (c_.prefill_ring || clean_victim(v, &hold));
         const bool no_copy = x.backed || clean || (free_blocks_.empty() && !drop_host_coldest(&hold, false));
         if (clean) count_clean();
         int32_t b = -1;
@@ -3038,6 +3061,13 @@ DgCore::ResidentResult DgCore::make_resident(uint32_t g, const std::vector<uint3
           b = free_blocks_.back();
           st_.expert_d2h_bytes += unit_bytes_;
           t_->d2h(x.slot, b);  // the dirty unit's only copy: written back before its slot is reused
+          if (hotpin() && c_.wb_defer && !c_.inclusive) {
+            void* done = event();
+            t_->record(done, DgTransport::kD2h);
+            pending_slots.emplace_back(x.slot, done);
+          } else {
+            wb.push_back(x.slot);
+          }
           free_blocks_.pop_back();
           ++n_wb;
         }
@@ -3052,14 +3082,14 @@ DgCore::ResidentResult DgCore::make_resident(uint32_t g, const std::vector<uint3
           to_lower(v);
           continue;
         }
-        wb.push_back(x.slot);
         x.home = Home::Host;
         x.slot = -1;
         x.block = b;
         hpush(v);
         hold[v] = 1;
       }
-      flush_d2h();
+      if (!wb.empty()) flush_d2h();
+      if (free_slots_.empty() && !pending_slots.empty()) release_slot();
       require(!free_slots_.empty(), SS_E_BACKEND, "ss_dg_make_resident: no slot for a unit");
       const uint32_t k = in[next];
       Entry& x = e_[k];
@@ -3163,6 +3193,7 @@ DgCore::ResidentResult DgCore::make_resident(uint32_t g, const std::vector<uint3
       // consistent ownership (every slot, block and event held once), but what the device holds is unknown: the core
       // is poisoned, and so is its context.
       reset_failed_ = true;
+      for (const auto& pending : pending_slots) free_slots_.push_back(pending.first);
       free_slots_.insert(free_slots_.end(), wb.begin(), wb.end());
       wb.clear();
       free_blocks_.insert(free_blocks_.end(), released.begin(), released.end());

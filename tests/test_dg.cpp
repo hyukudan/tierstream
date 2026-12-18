@@ -7084,6 +7084,63 @@ TEST(dg_hotpin_transition_protects_older_victim) {
   r.verify();
 }
 
+TEST(dg_hotpin_exclusive_refill) {
+  const auto disk = disk_flags(48, 8, 40);
+  ResRig r({48}, 8, 1, 0, true, &disk, 32, 3, 0, [](DgConfig& c) {
+    c.hotpin = c.wb_defer = c.wb_on_d2h = true;
+  });
+  // One spare and one source still in use during eviction can leave
+  // two holes. Repeated promotions must not accumulate more.
+  for (int i = 0; i < 512; ++i) {
+    const auto host = r.core->host_order();
+    CHECK(host.size() >= 30);
+    r.core->make_resident(0, {host.back()}, {});
+    CHECK(r.core->free_blocks() <= 2);
+    CHECK_EQ(r.core->backed_units(), 0u);
+    r.verify();
+  }
+  CHECK(r.core->stats().mkres_wb_bytes > 0);
+  for (int i = 0; i < 32; ++i) {
+    const auto host = r.core->host_order();
+    r.core->make_resident(0, {host[0], host[1], host[2], host[3]}, {});
+    CHECK(r.core->free_blocks() <= 5);
+    CHECK_EQ(r.core->backed_units(), 0u);
+    r.verify();
+  }
+  CHECK(r.v.what.empty());
+
+  // Decode can defer the copy into the next token. Drain before
+  // counting settled homes and checking their contents.
+  ResRig decode({48}, 8, 4, 0, true, &disk, 32, 3, 0, [](DgConfig& c) {
+    c.hotpin = c.wb_defer = c.wb_on_d2h = true;
+  });
+  decode.t->set_eager(true);
+  for (uint32_t i = 0; i < 256; ++i) {
+    decode.core->begin_token(++decode.seq);
+    serve_layer(decode, 0, {0, 1 + i % 39});
+    decode.core->end_token({});
+    CHECK_EQ(decode.core->backed_units(), 0u);
+    CHECK_EQ(decode.core->free_blocks(), 0u);
+  }
+  decode.core->drain();
+  decode.verify();
+  CHECK(decode.v.what.empty());
+  CHECK(decode.core->stats().wb_deferred > 0);
+  CHECK_EQ(decode.core->host_order().size(), 32u);
+
+  // A full pool with equal scores (or no pool at all) needs no D2H.
+  for (uint32_t ram : {0u, 4u}) {
+    const auto flags = disk_flags(16, 4, 4 + ram);
+    ResRig cold({16}, 4, 1, 0, true, &flags, ram, 3, 0, [](DgConfig& c) {
+      c.hotpin = c.wb_defer = c.wb_on_d2h = true;
+    });
+    cold.core->make_resident(0, {8, 9, 10, 11}, {});
+    CHECK_EQ(cold.core->stats().expert_d2h_bytes, 0u);
+    cold.verify();
+    CHECK(cold.v.what.empty());
+  }
+}
+
 TEST(dg_hotpin_deferred_warm_swap) {
   const auto disk = disk_flags(8, 2, 4);
   ResRig r({8}, 2, 2, 0, true, &disk, 2, 3, 0, [](DgConfig& c) {
