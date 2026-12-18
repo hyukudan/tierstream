@@ -140,6 +140,12 @@ DgHostBytes dg_host_bytes(uint32_t gated, uint64_t unit_bytes, uint64_t part_max
   return h;
 }
 
+// Registered UMA slots take aligned reads directly. read_range chunks any
+// mismatched offsets through the four-sector minimum, even on hint workers.
+static uint64_t bounce_request(const ss_options& o) {
+  return o.backend == SS_BACKEND_HIP ? 1 : o.staging_bytes;
+}
+
 void dg_budget_inputs(const Desc& d, const ss_options& o, ss_budget_in* in) {
   uint32_t gated = 0;
   uint64_t part_max = 0, max_align = 4096;
@@ -153,7 +159,7 @@ void dg_budget_inputs(const Desc& d, const ss_options& o, ss_budget_in* in) {
   in->dg_disk_queue = o.dg_disk_queue;
   in->dg_part_max_bytes = part_max;
   in->dg_source_align = max_align;
-  in->dg_bounce_request = o.staging_bytes;
+  in->dg_bounce_request = bounce_request(o);
   in->staging = o.dg_disk_staging ? o.dg_disk_staging : 8u;
   if (o.dg_disk_queue == SS_DG_DISK_QUEUE_AUTO) {  // resolved as the open resolves it (no disk tier: 0, no reader)
     const DgDiskQueue dq = dg_resolve_disk_queue(d, o);
@@ -423,7 +429,7 @@ DgLayout dg_layout(const Desc& d, const Plan& p, const ss_options& o) {
   for (const Source& src : d.sources) max_align = std::max(max_align, src.align);
   for (int L : x.gated)
     for (const Part& part : d.layers[size_t(L)].parts) part_max = std::max(part_max, part.bytes);
-  const DgHostBytes hb = dg_host_bytes(G, x.unit_bytes, part_max, max_align, o.staging_bytes, x.disk_queue, uma ? 0 : x.S, x.L);
+  const DgHostBytes hb = dg_host_bytes(G, x.unit_bytes, part_max, max_align, bounce_request(o), x.disk_queue, uma ? 0 : x.S, x.L);
   x.bounce_bytes = hb.bounce;
   x.bounce_readers = hb.bounce_readers;
   const uint64_t bounce_total = hb.bounce_total();

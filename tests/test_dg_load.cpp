@@ -21,6 +21,22 @@
 #include "file_reader.hpp"
 #include "xxh64.hpp"
 namespace {
+TEST(uma_hint_bounces) {
+  ss_options o;
+  ss_options_defaults(&o);
+  o.backend = SS_BACKEND_HIP;
+  o.dg_disk_tier = 1;
+  o.dg_disk_queue = 8;
+  o.dg_landing_blocks = 24;
+  ss_budget_in in{};
+  ss::dg_budget_inputs(ss::Desc{}, o, &in);
+  auto h = ss::dg_host_bytes(40, 18800640, 18800640, 4096, in.dg_bounce_request,
+                             in.dg_disk_queue, 0, in.dg_landing_blocks);
+  CHECK_EQ(h.bounce_readers, 33u);
+  CHECK_EQ(h.bounce, 4ull * 4096);
+  CHECK(h.bounce_total() < (1ull << 20));
+}
+
 struct Fixture {
   sstest::DgModel model{"load", 3, 32};
   ss::Desc d = ss::desc_from_json(ss::json_parse(model.json));

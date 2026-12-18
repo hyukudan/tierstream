@@ -32,6 +32,7 @@ int main() {
     CHECK(!r.budget.host_pinned_bytes && r.budget.tier_mode == TS_TIER_MODE_INCLUSIVE);
     ts_plan_totals t{};
     ts_plan_get_totals(p, &t);
+    CHECK(t.n_resident >= (96 * GiB) / unit_bytes - 80 - (12 * rows + 1));
     CHECK(t.n_resident + t.n_disk == 7680 && !t.pinned_bytes);
     CHECK(t.resident_bytes + t.disk_bytes == 7680 * unit_bytes);
     static_assert(7680 * unit_bytes > 134 * GiB && 7680 * unit_bytes < 135 * GiB);

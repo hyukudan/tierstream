@@ -759,6 +759,8 @@ TEST(dg_ds41_rtx6000_profile) {
     CHECK_EQ(k.b.host_pinned_bytes, 0u);
     ss_plan_totals uma{};
     ss_plan_get_totals(k.p, &uma);
+    const uint64_t old_buffers = bytes + (145ull << 20);
+    CHECK(uma.n_resident >= (126 * GiB - old_buffers) / bytes - 80 - 73);
     CHECK(uma.n_resident && uma.n_disk && !uma.n_pinned);
 #ifndef TS_TEST_HAS_HIP
     const auto hip = ss_open(k.d, &k.b, k.p, &k.o, &k.c);

@@ -35,8 +35,8 @@ inline ts_status plan_strix(const ts_desc* d, uint64_t free_uma, const std::vect
   out.struct_size = sizeof out;
   status = ts_budget_plan(&in, &out);
   if (status != TS_OK) return status;
-  // One reset buffer, nine reader buffers (at most 16 MiB each for 4 KiB sources), table and control words.
-  const uint64_t buffers = stride + (9 * 16 + 1) * (GiB / 1024);
+  // Reset buffer, private four-sector readers, slot table and controls.
+  const uint64_t buffers = stride + (1 + in.dg_disk_queue) * 4 * in.dg_source_align + (GiB >> 10);
   if (b.device_bytes - limits.vram_margin_bytes <= buffers) return TS_E_CAPACITY;
   const uint64_t reserve = limits.vram_margin_bytes + buffers;
   const uint64_t spares = layers * b.dynamic_slots_per_layer + b.ring_slots;
