@@ -168,13 +168,18 @@ class DeviceTransport final : public DgTransport {
   }
 #else
     try {
+      int dev = 0, ce_count = 0;
+      if (cudaGetDevice(&dev) == cudaSuccess &&
+          cudaDeviceGetAttribute(&ce_count, cudaDevAttrAsyncEngineCount, dev) == cudaSuccess) {
+        full_duplex_ce_ = ce_count >= 2;
+      }
       int lo = 0, hi = 0;
       ck(cudaDeviceGetStreamPriorityRange(&lo, &hi), "cudaDeviceGetStreamPriorityRange");
       ck(cudaStreamCreateWithPriority(&s_[kDem], cudaStreamNonBlocking, hi), "cudaStreamCreate (demand)");
       ck(cudaStreamCreateWithPriority(&s_[kDemB], cudaStreamNonBlocking, hi), "cudaStreamCreate (demand B)");
       ck(cudaEventCreateWithFlags(&demand_ev_, cudaEventDisableTiming), "cudaEventCreate (demand join)");
       ck(cudaStreamCreateWithPriority(&s_[kPf], cudaStreamNonBlocking, lo), "cudaStreamCreate (prefetch)");
-      ck(cudaStreamCreateWithFlags(&s_[kD2h], cudaStreamNonBlocking), "cudaStreamCreate (write-back)");
+      ck(cudaStreamCreateWithPriority(&s_[kD2h], cudaStreamNonBlocking, lo), "cudaStreamCreate (write-back)");
       ck(cudaHostAlloc(reinterpret_cast<void**>(&table_pin_), size_t(x_.keys ? x_.keys : 1) * 4, cudaHostAllocPortable),
          "cudaHostAlloc (table staging)");
     } catch (...) {  // the destructor does not run for a throwing constructor
@@ -185,6 +190,7 @@ class DeviceTransport final : public DgTransport {
       throw;
     }
   }
+  bool full_duplex() const override { return full_duplex_ce_; }
   void* demand_fence() override { return demand_ev_; }
   ~DeviceTransport() override {
     cudaEventDestroy(demand_ev_);
@@ -310,8 +316,18 @@ class DeviceTransport final : public DgTransport {
   }
   uint32_t parts() const override { return uint32_t(x_.part_bytes.size()); }
   uint64_t part_bytes(uint32_t p) const override { return x_.part_bytes[p]; }
-  // Default flags: a system-scope fence before the write (the release the kernels' acquire loads pair with).
+  // On kDem / kDemB, individual slot_of writes are followed by signal_ready / signal_ready_part's single
+  // CU_STREAM_WRITE_VALUE_DEFAULT release fence on kDem (after kDemB joins via demand_ev_), so avoid per-expert
+  // system-scope fences by using cuMemsetD32Async (CUDA 12+/13+ v2 cuStreamWriteValue32 rejects
+  // CU_STREAM_WRITE_VALUE_NO_MEMORY_BARRIER with CUDA_ERROR_INVALID_VALUE). Other streams (e.g. kPf) retain the
+  // default system-scope release fence.
   void write_entry(Stream s, uint32_t key, int32_t v) override {
+    if (s == kDem || s == kDemB) {
+      ck_drv(cuMemsetD32Async(reinterpret_cast<CUdeviceptr>(slot_of_ + key), static_cast<unsigned int>(v), 1,
+                              reinterpret_cast<CUstream>(s_[s])),
+             "cuMemsetD32Async (table)");
+      return;
+    }
     ck_drv(cuStreamWriteValue32(reinterpret_cast<CUstream>(s_[s]), reinterpret_cast<CUdeviceptr>(slot_of_ + key),
                                 cuuint32_t(v), CU_STREAM_WRITE_VALUE_DEFAULT),
            "cuStreamWriteValue32 (table)");
@@ -530,6 +546,7 @@ class DeviceTransport final : public DgTransport {
   cudaStream_t s_[4]{};
   cudaEvent_t demand_ev_ = nullptr;
   int32_t* table_pin_ = nullptr;  // keys entries
+  bool full_duplex_ce_ = false;
 #endif
   bool flush_ready_ = false;
 };

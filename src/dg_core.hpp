@@ -30,6 +30,9 @@ class DgTransport {
   enum Stream { kDem = 0, kPf = 1, kD2h = 2, kDemB = 3 };
   // One service thread submits each expert (all parts, publication and source event)
   // to a single lane. The primary stream remains the release point for both lanes.
+  // True when the device has dedicated concurrent H2D and D2H copy engines (asyncEngineCount >= 2),
+  // so kD2h write-backs do not need to serialize behind kDem's post_ready_ev_.
+  virtual bool full_duplex() const { return false; }
   virtual void* demand_fence() { return nullptr; }
   Stream demand_stream() {
     if (!demand_fence()) return kDem;
@@ -919,6 +922,7 @@ class DgCore {
   // every entry that differs from it is marked (no table write bypasses set_entry); not kept otherwise.
   std::vector<int32_t> uploaded_;
   bool uploaded_valid_ = false;
+  bool table_dirty_ = false;  // true when set_entry() modified table_ without a matching device write_entry()
   std::vector<int32_t> free_slots_, free_blocks_;
   std::deque<Writeback> wbs_;
   std::deque<Deferred> deferred_;

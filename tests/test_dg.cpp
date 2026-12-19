@@ -215,6 +215,8 @@ class Scripted final : public DgTransport {
   // dg_diag: the marks in the trace, {kDem, Mark, g, which, 0} (no device work)
   void diag_mark(uint32_t g, int which) override { trace_.push_back({int64_t(kDem), int64_t(Mark), g, which, 0}); }
   void set_eager(bool on) { eager_ = on; }      // every operation runs as soon as it can (no scheduler draws)
+  void set_full_duplex(bool on) { full_duplex_ = on; }
+  bool full_duplex() const override { return full_duplex_; }
   size_t reads_in_flight() const { return in_flight_.size(); }
   uint64_t max_in_flight() const { return max_in_flight_; }
   uint64_t landed_out_of_order() const { return landed_ooo_; }
@@ -509,6 +511,7 @@ class Scripted final : public DgTransport {
   std::vector<std::vector<int64_t>> trace_;
   std::vector<int32_t> wb_slots_;
   bool slow_d2h_ = false;
+  bool full_duplex_ = false;
   bool held_[3] = {false, false, false};
   bool move_faults_ = false;
   int fail_at_ = 0;
@@ -1259,8 +1262,11 @@ Outcome run(const Shape& sh, int tokens, uint64_t seed, int mutation, unsigned j
       {
         const auto& is = t.issued();
         const auto up = std::find(is.begin(), is.end(), Scripted::Upload);
-        if (std::find(is.begin(), up, Scripted::D2H) != up || std::find(is.begin(), up, Scripted::D2HPart) != up)
+        if (up != is.end() &&
+            (std::find(is.begin(), up, Scripted::D2H) != up || std::find(is.begin(), up, Scripted::D2HPart) != up))
           v.set("a write-back was issued before the boundary's table upload");
+        if (up == is.end() && std::find(is.begin(), is.end(), Scripted::D2H) != is.end())
+          v.set("a boundary write-back was issued without a table upload");
       }
       core.check();
       t.steps(jitter);
@@ -1874,9 +1880,10 @@ TEST(dg_defer_order_budget_boundary) {
   CHECK_EQ(m->core->stats().wb_boundary_flushed, 0ull);
   m->core->begin_token(3);
   m->t->clear_issued();
-  m->core->end_token({});  // no victim; bound max(0, 1) = 1: the three oldest go after the upload
+  m->core->end_token({});  // no victim, 0 table changes (upload skipped); bound max(0, 1) = 1: the three oldest flush
   m->core->check();
-  CHECK(!m->t->issued().empty() && m->t->issued()[0] == kUpload);
+  CHECK(!m->t->issued().empty() && m->t->issued()[0] == kPart);
+  CHECK(std::find(m->t->issued().begin(), m->t->issued().end(), kUpload) == m->t->issued().end());
   CHECK(m->t->wb_slots() == std::vector<int32_t>({6, 6, 6, 5, 5, 5, 4, 4, 4}));
   CHECK_EQ(m->core->stats().wb_boundary_flushed, 3ull);
   CHECK_EQ(m->core->stats().wb_boundary_flushed_bytes, 3ull * 8192);
@@ -1931,7 +1938,9 @@ TEST(dg_defer_budgets) {
     CHECK(m->t->issued() == Kinds({kH2D, kEntry, kReady}));
     m->t->clear_issued();
     m->serve_w(0, {1});
-    CHECK(m->t->issued() == Kinds({kPart}));  // one part's credit: nothing was saved
+    // Unused credit carried across the two ahead layers (2048 + 2048 + 2048 = 6144 <= max_outstanding 16384):
+    // issues victim 7's 3 parts (2048 + 2048 + 4096, debt -2048) and records its completion event.
+    CHECK(m->t->issued() == Kinds({kPart, kPart, kPart, kRecord}));
     m->t->clear_issued();
     m->core->issue_writebacks(2);  // the last gated layer
     CHECK(m->t->issued().empty());
@@ -1988,8 +1997,8 @@ TEST(dg_defer_budgets) {
     m->core->issue_writebacks(0);  // 2048 of credit, held back by the cap (the event has not completed)
     CHECK(m->t->issued().empty());
     m->t->drain_all();
-    m->core->issue_writebacks(0);  // collected: one part (the credit was kept, not doubled)
-    CHECK(m->t->issued() == Kinds({kPart}));
+    m->core->issue_writebacks(0);  // collected: unused credit accumulated (2048 + 2048 = 4096 <= max_outstanding 8192)
+    CHECK(m->t->issued() == Kinds({kPart, kPart}));
     m->core->check();
     m->core->end_token({});
     m->core->check();
@@ -8585,4 +8594,52 @@ TEST(dg_uma_hotpin_prefill_ring_deferred_admit) {
   CHECK(r.core->slot_of(12) >= 0);
   r.verify();
   CHECK(r.v.what.empty());
+}
+
+TEST(dg_pcie_full_duplex_and_dirty_upload) {
+  // 1. Full-duplex kD2h omits the false kDem -> kD2h post_ready_ev_ Record/Wait barrier.
+  {
+    auto m = deferred_four(0, 0, true);
+    m->t->set_full_duplex(true);
+    m->core->begin_token(2);
+    m->t->clear_issued();
+    m->serve_w(0, {0});  // hit + 1 part on kD2h without Record/Wait on kDem
+    CHECK(m->t->issued() == Kinds({kPart}));
+    for (const auto& op : m->t->trace()) {
+      if (Scripted::Kind(op[1]) == Scripted::D2HPart) CHECK_EQ(op[0], int64_t(DgTransport::kD2h));
+      CHECK(Scripted::Kind(op[1]) != Scripted::Wait);
+    }
+    m->core->end_token({});
+    m->core->check();
+  }
+  // 2. Dirty-tracked upload_table: skipped when 0 entries changed, executed when entries change.
+  {
+    auto m = deferred_four();
+    // Empty token with 0 changes: upload_table is skipped.
+    m->core->begin_token(2);
+    m->t->clear_issued();
+    m->core->end_token({});
+    CHECK(std::find(m->t->issued().begin(), m->t->issued().end(), kUpload) == m->t->issued().end());
+    m->core->check();
+    // Pure hit token with 0 misses and 0 evictions: upload_table is skipped.
+    m->core->begin_token(3);
+    m->t->clear_issued();
+    CHECK_EQ(m->serve_w(1, {0, 1}), 0ull);
+    m->t->clear_issued();
+    m->core->end_token({});
+    CHECK(std::find(m->t->issued().begin(), m->t->issued().end(), kUpload) == m->t->issued().end());
+    m->core->check();
+  }
+  // 3. Credit accumulates across layers up to max_outstanding_ (and caps there).
+  {
+    auto m = deferred_four(2048, 8192);  // max_outstanding = 8192 (1 unit)
+    m->core->begin_token(2);
+    for (int i = 0; i < 6; ++i) m->core->issue_writebacks(0, kAhead);  // 6 * 2048 = 12288, capped at 8192
+    m->t->clear_issued();
+    m->core->issue_writebacks(0);  // capped at 8192: issues whole victim 7 (8192) and stops at outstanding == cap
+    CHECK(m->t->issued() == Kinds({kPart, kPart, kPart, kRecord}));
+    CHECK_EQ(m->core->wb_outstanding_bytes(), 8192ull);
+    m->core->end_token({});
+    m->core->check();
+  }
 }

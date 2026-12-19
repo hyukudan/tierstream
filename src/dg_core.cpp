@@ -1317,6 +1317,7 @@ void DgCore::publish_tier(uint32_t k) {
 // are never victims) is never rewritten while an engine kernel may read it. Unchanged keys inside a range get their
 // own (identical) value: the device table equals the mirror at every key after each upload.
 void DgCore::set_entry(uint32_t k, int32_t v) {
+  if (table_[k] != v) table_dirty_ = true;
   table_[k] = v;
   publish_tier(k);
   if (mut_ == kUnmarkedEntry) return;  // test-only: a write the next range upload would miss
@@ -1328,6 +1329,7 @@ void DgCore::set_entry(uint32_t k, int32_t v) {
 void DgCore::clear_marks() {
   std::fill(mark_lo_.begin(), mark_lo_.end(), kNone);
   std::fill(mark_hi_.begin(), mark_hi_.end(), 0u);
+  table_dirty_ = false;
 }
 
 // One range per marked layer, then the kDem sync (also with no range, as the whole-table upload); the marks are
@@ -1359,8 +1361,10 @@ void DgCore::upload() {
 }
 
 void DgCore::write_entry(DgTransport::Stream s, uint32_t k, int32_t v) {
+  const bool was_dirty = table_dirty_;
   set_entry(k, v);
   t_->write_entry(s, k, v);
+  table_dirty_ = was_dirty;  // device already received this entry on stream s (synced before end_token upload)
   if (uploaded_valid_) uploaded_[k] = v;  // on the device too (the mark stays: the next upload rewrites the same value)
 }
 
@@ -1454,11 +1458,12 @@ void DgCore::issue_writebacks(uint32_t g, const std::function<bool()>& ahead) {
   }
   if (g + 1 >= gated()) return;
   const int64_t grant = int64_t(layer_bytes_);
-  credit_ = std::min(credit_ + grant, grant);  // a debt carries over, unused credit (also under the cap) does not
+  const int64_t cap = int64_t(std::min<uint64_t>(max_outstanding_, uint64_t(INT64_MAX)));
+  credit_ = std::min<int64_t>(credit_ + grant, cap);  // accumulate unused credit across layers up to max_outstanding_
   st_.collected_mid += collect();
   bool after_ready = false;
   while (credit_ > 0 && !deferred_.empty() && outstanding_ < max_outstanding_ && !(ahead && ahead())) {
-    if (wb_stream_ == DgTransport::kD2h && !after_ready) {  // kD2h: behind the ready (and copies) already on kDem
+    if (wb_stream_ == DgTransport::kD2h && !after_ready && !t_->full_duplex()) {  // single-CE kD2h: behind the ready (and copies) already on kDem
       t_->record(post_ready_ev_, DgTransport::kDem);
       t_->wait(DgTransport::kD2h, post_ready_ev_);
       after_ready = true;
@@ -2562,7 +2567,15 @@ void DgCore::end_token(const std::vector<uint32_t>& keep, uint32_t rows) {
   // reference, cache.cpp:552-566). The device is done with the token, and an evicting slot is reused only after its
   // write-back's event.
   if (diag_) bt.select_us = us_since(t);
-  upload();  // the device table = the host mirror (the changed layers' entries only)
+  if (table_dirty_) {
+    upload();  // the device table = the host mirror (the changed layers' entries only)
+  } else {
+    if (range_uploads_ && !uploaded_valid_) {
+      uploaded_ = table_;
+      uploaded_valid_ = true;
+    }
+    clear_marks();
+  }
   if (diag_) bt.upload_us = us_since(t);
   // wb_defer: a victim selected now is deferred into the next token, behind what the last token left. Of those older
   // records, as many as the larger of this and the last boundary's victim counts are carried along (pending counted
