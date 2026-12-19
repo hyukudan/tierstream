@@ -23,15 +23,27 @@
 #include <cstdlib>
 #include <liburing.h>
 #include <map>
-#include <thread>
 
 namespace ts {
 namespace {
 struct DriveRing {
   static constexpr unsigned depth = 32;
-  static constexpr unsigned chunk = 1u << 20;
+  static constexpr unsigned chunk = 256u << 10;
   io_uring ring{};
-  bool ready = io_uring_queue_init(depth, &ring, 0) == 0;
+  bool ready = init(&ring);
+
+  static bool init(io_uring* r) {
+    unsigned flags = 0;
+#ifdef IORING_SETUP_SINGLE_ISSUER
+    flags |= IORING_SETUP_SINGLE_ISSUER;
+#endif
+#ifdef IORING_SETUP_COOP_TASKRUN
+    flags |= IORING_SETUP_COOP_TASKRUN;
+#endif
+    if (flags && io_uring_queue_init(depth, r, flags) == 0) return true;
+    *r = io_uring{};
+    return io_uring_queue_init(depth, r, 0) == 0;
+  }
 
   ~DriveRing() {
     if (ready) io_uring_queue_exit(&ring);
@@ -39,27 +51,21 @@ struct DriveRing {
 
   bool batch(int fd, char* dst, unsigned bytes, uint64_t offset) {
     if (!ready) return false;
-    // A worker can switch files and staging buffers between calls. Pin only
-    // for this batch and unregister after draining every CQE, including errors.
-    iovec buffer{dst, bytes};
-    const bool fixed_file = io_uring_register_files(&ring, &fd, 1) == 0;
-    const bool fixed_buffer = io_uring_register_buffers(&ring, &buffer, 1) == 0;
+    // Submit directly without per-batch register/unregister churn so multi-MB
+    // reads avoid pinning and unpinning 4 KiB pages on every batch.
     unsigned count = 0;
     for (unsigned pos = 0; pos < bytes; pos += chunk) {
       auto* sqe = io_uring_get_sqe(&ring);
       if (!sqe) break;
       unsigned len = std::min(chunk, bytes - pos);
-      const int file = fixed_file ? 0 : fd;
-      if (fixed_buffer) io_uring_prep_read_fixed(sqe, file, dst + pos, len, offset + pos, 0);
-      else io_uring_prep_read(sqe, file, dst + pos, len, offset + pos);
-      if (fixed_file) sqe->flags |= IOSQE_FIXED_FILE;
+      io_uring_prep_read(sqe, fd, dst + pos, len, offset + pos);
       sqe->user_data = len;
       ++count;
     }
 
     unsigned submitted = 0;
     while (submitted < count) {
-      int rc = io_uring_submit(&ring);
+      int rc = io_uring_submit_and_wait(&ring, count - submitted);
       if (rc == -EINTR) continue;
       if (rc <= 0) break;
       submitted += unsigned(rc);
@@ -69,14 +75,18 @@ struct DriveRing {
     // partial submission before letting pread or the caller reuse these pages.
     bool complete = submitted == (bytes + chunk - 1) / chunk;
     bool usable = complete, short_read = false;
-    while (submitted) {
+    unsigned remaining = submitted;
+    while (remaining) {
       io_uring_cqe* cqe = nullptr;
-      int rc = io_uring_wait_cqes(&ring, &cqe, submitted, nullptr, nullptr);
-      if (rc == -EINTR) continue;
-      if (rc < 0) {
-        // With a plain ring, submitted reads publish CQEs without another enter.
-        usable = false;
-        while (io_uring_peek_cqe(&ring, &cqe) != 0) std::this_thread::yield();
+      if (io_uring_peek_cqe(&ring, &cqe) != 0) {
+        int rc = io_uring_wait_cqes(&ring, &cqe, remaining, nullptr, nullptr);
+        if (rc == -EINTR) continue;
+        if (rc < 0) {
+          usable = false;
+          int wrc = 0;
+          do { wrc = io_uring_wait_cqe(&ring, &cqe); } while (wrc == -EINTR);
+          if (wrc < 0) break;
+        }
       }
       if (cqe->res < 0) usable = false;
       if (cqe->res != int(cqe->user_data)) {
@@ -84,10 +94,8 @@ struct DriveRing {
         if (cqe->res >= 0) short_read = true;
       }
       io_uring_cqe_seen(&ring, cqe);
-      --submitted;
+      --remaining;
     }
-    if (fixed_buffer && io_uring_unregister_buffers(&ring)) usable = false;
-    if (fixed_file && io_uring_unregister_files(&ring)) usable = false;
     if (!usable) {
       io_uring_queue_exit(&ring);
       ready = false;

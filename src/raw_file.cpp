@@ -410,7 +410,7 @@ uint64_t RawFile::read_split(void* dst, uint64_t n, uint64_t offset, uint64_t pa
       }
       if (stopped || error) continue;
       try {
-        on_part(p + done, got[i]);
+        if (on_part) on_part(p + done, got[i]);
       } catch (...) {
         thrown = std::current_exception();
         stopped = true;
@@ -659,6 +659,7 @@ uint64_t RawFile::read(void* dst, uint64_t n, uint64_t offset) const {
 
 uint64_t RawFile::read_split(void* dst, uint64_t n, uint64_t offset, uint64_t part,
                             const std::function<void(const char*, uint64_t)>& on_part) const {
+  if (!on_part) return read(dst, n, offset);
   // positional reads in order (the pools give the queue depth here)
   char* p = static_cast<char*>(dst);
   uint64_t done = 0;

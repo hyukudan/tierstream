@@ -140,10 +140,10 @@ DgHostBytes dg_host_bytes(uint32_t gated, uint64_t unit_bytes, uint64_t part_max
   return h;
 }
 
-// Registered UMA slots take aligned reads directly. read_range chunks any
-// mismatched offsets through the four-sector minimum, even on hint workers.
+// Registered UMA slots take aligned reads directly. Use a 1 MiB bounce buffer
+// (256 4 KiB sectors) so unaligned GGUF tensors avoid tiny-read syscall cliffs.
 static uint64_t bounce_request(const ss_options& o) {
-  return o.backend == SS_BACKEND_HIP ? 1 : o.staging_bytes;
+  return o.backend == SS_BACKEND_HIP ? (uint64_t(1) << 20) : o.staging_bytes;
 }
 
 void dg_budget_inputs(const Desc& d, const ss_options& o, ss_budget_in* in) {

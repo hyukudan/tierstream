@@ -74,6 +74,11 @@ void* io_alloc(size_t bytes, unsigned flags, void** device, const char* what) {
   if (!bytes) bytes = 1;
   void* host = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   if (host == MAP_FAILED) fail(SS_E_NOMEM, what);
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+  // Best-effort transparent hugepages before mlock/hipHostRegister to cut 4 KiB
+  // TLB and page-pinning overhead on multi-GB UMA arenas.
+  (void)madvise(host, bytes, MADV_HUGEPAGE);
+#endif
   // Registration alone allows reclaim during later GPU allocations.
   // A low RLIMIT_MEMLOCK still permits correct direct I/O.
   if (mlock(host, bytes)) std::fprintf(stderr, "dg_load %s: mlock unavailable, pages may swap\n", what);

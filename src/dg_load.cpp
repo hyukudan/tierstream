@@ -755,7 +755,7 @@ std::vector<DgDepthCtl::Decision> DgDepthCtl::ring() const { return ring_; }
 // siblings so a saturated demand pool never waits on its own queue.
 bool DgReadPool::read_striped(const Range* parts, size_t count, int locations) {
   constexpr uint64_t page = 4096;
-  if (!stripe_demand_ || locations < 3 || current_read.traffic != ReadClass::Demand) return false;
+  if (!stripe_demand_ || locations < 2 || current_read.traffic != ReadClass::Demand) return false;
   uint64_t bytes = 0;
   for (size_t j = 0; j < count; ++j) {
     const auto& p = parts[j];
@@ -772,9 +772,12 @@ bool DgReadPool::read_striped(const Range* parts, size_t count, int locations) {
   }
   // Divide the logical unit, including layouts with separate matrix offsets
   // or separate HIP destinations. Never split a verified chunk at a new seam.
-  uint64_t edge[] = {0, 0, 0, bytes};
-  for (size_t i = 1; i < 3; ++i) {
-    edge[i] = (bytes / page * i / 3) * page;
+  const size_t slices = std::min<size_t>(size_t(locations), 4);
+  uint64_t edge[5]{};
+  edge[0] = 0;
+  edge[slices] = bytes;
+  for (size_t i = 1; i < slices; ++i) {
+    edge[i] = (bytes / page * i / slices) * page;
     uint64_t base = 0;
     for (size_t j = 0; j < count; ++j) {
       const auto& p = parts[j];
@@ -805,18 +808,17 @@ bool DgReadPool::read_striped(const Range* parts, size_t count, int locations) {
       base += p.bytes;
     }
   };
-  void* jobs[2]{};
+  void* jobs[3]{};
   std::exception_ptr error;
   try {
-    jobs[0] = stripe_workers_->submit([&] { read(0); });
-    jobs[1] = stripe_workers_->submit([&] { read(1); });
-    read(2);
+    for (size_t i = 0; i + 1 < slices; ++i) jobs[i] = stripe_workers_->submit([&, i] { read(i); });
+    read(slices - 1);
   } catch (...) { error = std::current_exception(); }
   // Even a failed submission or a short read cannot release the destination
   // until every sibling has stopped writing it.
-  for (auto job : jobs) {
-    if (!job) continue;
-    try { stripe_workers_->wait(job); }
+  for (size_t i = 0; i + 1 < slices; ++i) {
+    if (!jobs[i]) continue;
+    try { stripe_workers_->wait(jobs[i]); }
     catch (...) { if (!error) error = std::current_exception(); }
   }
   if (error) std::rethrow_exception(error);
