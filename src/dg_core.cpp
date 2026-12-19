@@ -1658,7 +1658,11 @@ bool DgCore::fetch_impl(uint32_t g, uint32_t unit, bool prefetch, bool budgeted,
   const bool repeat = filter && x.demand_epoch && epoch_ - x.demand_epoch < frequency_interval_;
   // Bank routing protects persistent VRAM independently of RAM admission.
   // Even the first touch can leave a RAM home when the bank releases it.
-  bool bypass = filter && disk && (!repeat || (c_.home_blocks && prior <= demand_weight));
+  // In in-place speculative admission, route to Home::Coming (spec_coming_) so
+  // accepted drafts promote in-place and rejected drafts revert at zero cost.
+  // In 2-tier UMA (home_blocks == 0) without pressure, fill free slots directly.
+  bool bypass = filter && disk && !spec_in_place_ &&
+                (c_.home_blocks ? (!repeat || prior <= demand_weight) : (pressure && !repeat));
   if (filter && !prefetch && pressure && !bypass) {
     // Within an epoch incumbent scores can only rise. Cache a lower
     // bound once and resolve ties and competing arrivals at the boundary.
@@ -3059,7 +3063,7 @@ void DgCore::set_deferred(bool enable) {
   if (enable == spec_mode_) return;
   if (enable) {
     require(c_.bank_slots >= c_.max_ids, SS_E_CAPACITY, "deferred admission needs full demand banks");
-    require(!c_.prefill_ring, SS_E_UNSUPPORTED, "deferred admission needs persistent decode slots");
+    require(!leased(), SS_E_INVALID, "deferred admission cannot start while arena tail is borrowed");
     candidates_.assign(keys_, uint8_t(0));
     cached_banks_.assign(bank_key_.size(), kNone);
     cached_stages_.assign(stage_ev_.size(), kNone);

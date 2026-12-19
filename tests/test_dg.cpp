@@ -8515,3 +8515,74 @@ TEST(dg_ram_burst_before_publication) {
   r.verify();
   CHECK(r.v.what.empty());
 }
+
+TEST(dg_uma_hotpin_prefill_ring_deferred_admit) {
+  // 2-tier UMA (home_blocks == 0) + HotPin + prefill_ring + in-place deferred admission:
+  // 1) set_deferred(true) works with prefill_ring when borrowed_ == 0 and is refused while borrowed_ > 0.
+  // 2) First-touch disk misses under spec_in_place_ stay in Home::Coming (no Home::Bank discard),
+  //    promoting accepted drafts in-place with zero extra disk reads and reverting rejected drafts.
+  // 3) Outside spec_in_place_, 2-tier UMA with free slots above spare_target fills directly without bank discard.
+  const auto disk = disk_flags(32, 8, 8);
+  ResRig r({32}, 8, 4, 0, true, &disk, 0, 3, 0, [](DgConfig& c) {
+    c.hotpin = c.prefill_ring = c.scored_auto = c.clean_evict = c.file_backed = true;
+  });
+  r.t->set_eager(true);
+  const auto stride = r.t->part_bytes(0);
+
+  // Borrowed arena tail (borrowed_ > 0) must still refuse set_deferred(true).
+  r.core->borrow_arena_tail(2 * stride);
+  CHECK(!error_of([&] { r.core->set_deferred(true); }, SS_E_INVALID).empty());
+  r.core->return_arena_tail();
+
+  // With borrowed_ == 0, set_deferred(true) succeeds alongside prefill_ring.
+  r.core->set_deferred(true);
+  r.core->begin_token(++r.seq);
+  serve_layer(r, 0, {0, 10, 11});
+  r.core->end_token({});
+  CHECK_EQ(r.core->stats().bank_serves, 0u);
+  CHECK(r.core->home(10) == DgCore::Home::Coming);
+  CHECK(r.core->home(11) == DgCore::Home::Coming);
+
+  const uint64_t reads_before_commit = r.t->reads();
+  ts_dg_unit accepted[] = {{0, 10}};
+  r.core->commit_admit(accepted, 1, {});
+  CHECK_EQ(r.t->reads(), reads_before_commit);
+  CHECK(r.core->home(10) == DgCore::Home::Device);
+  CHECK(r.core->slot_of(10) >= 0);
+  CHECK(r.core->home(11) == DgCore::Home::File);
+  CHECK(r.core->slot_of(11) < 0);
+  CHECK_EQ(r.core->admit_stats().committed, 1u);
+  CHECK_EQ(r.core->admit_stats().reused, 1u);
+  CHECK_EQ(r.core->admit_stats().discarded, 1u);
+  r.verify();
+  CHECK(r.v.what.empty());
+
+  // Accepted unit 10 is now resident (zero misses / zero disk reads).
+  const uint64_t misses_before = r.core->stats().misses;
+  const uint64_t reads_before = r.t->reads();
+  r.core->begin_token(++r.seq);
+  serve_layer(r, 0, {0, 10});
+  r.core->end_token({});
+  r.core->commit_admit(nullptr, 0, {});
+  CHECK_EQ(r.core->stats().misses, misses_before);
+  CHECK_EQ(r.t->reads(), reads_before);
+  r.verify();
+  CHECK(r.v.what.empty());
+
+  // Disable deferred admission: under steady-state pressure (free_slots == spare_target),
+  // 1st touch bypasses to bank (cold-scan protection), and 2nd touch promotes to Device.
+  r.core->set_deferred(false);
+  const uint64_t banks_before = r.core->stats().bank_serves;
+  r.core->begin_token(++r.seq);
+  serve_layer(r, 0, {0, 12});
+  r.core->end_token({});
+  CHECK_EQ(r.core->stats().bank_serves, banks_before + 1);
+  CHECK(r.core->home(12) == DgCore::Home::File);
+  r.core->begin_token(++r.seq);
+  serve_layer(r, 0, {0, 12});
+  r.core->end_token({});
+  CHECK(r.core->home(12) == DgCore::Home::Device);
+  CHECK(r.core->slot_of(12) >= 0);
+  r.verify();
+  CHECK(r.v.what.empty());
+}
