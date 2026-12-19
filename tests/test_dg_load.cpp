@@ -1776,6 +1776,8 @@ TEST(dg_matrix_prefix_generation_and_fences) {
 }
 
 TEST(dg_isolated_fragment_priority_and_accounting) {
+  // Isolated hint workers do not park when demand queue_ is non-empty (MFile::Pool already prioritizes demand_
+  // over hint_ per physical drive); queued landings still wait behind demand queue_ and can be cancelled.
   for (auto traffic : {ts::ReadClass::Hint, ts::ReadClass::Background}) {
     ts::DgReadPool pool(1, 2, true, 1);
     Gate reader;
@@ -1787,7 +1789,6 @@ TEST(dg_isolated_fragment_priority_and_accounting) {
       job = pool.submit_steps([&](uint32_t) -> uint64_t {
         const auto n = ++calls;
         if (n == 2) reader.wait();
-        if (n > 2 && ts::current_read.traffic != ts::ReadClass::Demand) unrelated = true;
         return (4u - n) * 4096u;
       }, 16384);
     }
@@ -1800,9 +1801,7 @@ TEST(dg_isolated_fragment_priority_and_accounting) {
     auto wrong = pool.submit_indexed([&](uint32_t) { unrelated = true; }, true);
     CHECK(!pool.can_land());
     reader.release();
-    spin_until([&] { return pool.counts().landing_queued == 2; });
-    CHECK_EQ(calls.load(), 2u);
-    pool.promote(job);
+    spin_until([&] { return calls.load() == 4; });  // isolated worker completes without parking
     CHECK(pool.cancel(wrong));
     hold.release();
     ts::DgReadPool::End end;
@@ -1810,9 +1809,9 @@ TEST(dg_isolated_fragment_priority_and_accounting) {
     pool.wait(first);
     pool.wait(second);
     CHECK_EQ(calls.load(), 4u);
-    CHECK_EQ(end.inherited, 8192u);
-    CHECK_EQ(end.predicted, 8192u);
-    CHECK_EQ(end.demanded, 8192u);
+    CHECK_EQ(end.yields, 0u);
+    CHECK_EQ(end.predicted, 16384u);
+    CHECK_EQ(end.demanded, 0u);
     CHECK(!unrelated.load());
   }
 }

@@ -293,7 +293,7 @@ void cache_write(const std::string& path, const std::string& text) {
 }  // namespace
 
 // Concurrent parts of one chunk-sized piece: queue depth on a drive even when a call holds only a couple of chunks.
-constexpr uint64_t kSubRead = uint64_t(4) << 20;
+constexpr uint64_t kSubRead = uint64_t(1) << 20;
 
 // Which requests use the stripe. The primary holds every byte, so a stripe only pays when both drives work on the
 // same request at once: a request of at least kSplitBytes (its stripe chunks read in parallel with the primary's), or a
@@ -305,7 +305,7 @@ constexpr uint64_t kSplitBytes = uint64_t(2) << 20;
 // location goes whole to whichever of the primary and that location has fewer bytes in flight (balanced routing; the
 // legacy routing: only while other requests are in flight, to the less loaded by the large-request shares).
 constexpr uint64_t kBalanceBytes = uint64_t(1) << 20;
-constexpr uint32_t kSplitBatch = 64;
+constexpr uint32_t kSplitBatch = 16;
 
 struct MFile::Impl {
   struct Loc {
@@ -538,7 +538,7 @@ struct MFile::Impl {
     for (uint64_t at = off; at < stop;) {
       const uint64_t c = grid.index(at);
       const uint64_t bytes = std::min(stop, grid.offset(c + 1)) - at;
-      size_t loc = (grid.expert_bytes || allow_stripe || prefer_stripe.load()) && !chunk_loc.empty() && states[c].load() &&
+      size_t loc = (allow_stripe || prefer_stripe.load()) && !chunk_loc.empty() && states[c].load() &&
                            locs[chunk_loc[size_t(c)]]->enabled.load()
                        ? chunk_loc[size_t(c)] : 0;
       if (!grid.expert_bytes && loc && share && !prefer_stripe.load()) {
@@ -620,6 +620,10 @@ struct MFile::Impl {
     std::lock_guard<std::mutex> lock(share_mu);
     ++large;
     Route r = shares_locked();
+    if (grid.expert_bytes || locs.size() >= 3) {
+      r.split = true;
+      return r;
+    }
     r.split = large % kSingleEvery != 0 && large >= split_off_until;
     return r;
   }
@@ -651,6 +655,7 @@ struct MFile::Impl {
     auto ewma = [](double& v, double sample) { v = v > 0 ? v * 0.75 + sample * 0.25 : sample; };
     for (size_t l = 0; l < locs.size(); ++l)
       if (loc_bytes[l] && loc_end[l] > t0) ewma(rate[l], double(loc_bytes[l]) / double(loc_end[l] - t0));
+    if (grid.expert_bytes || locs.size() >= 3) return;
     double whole = double(bytes) / double(end - t0);
     if (!legacy) {
       LoadClass& c = classes[load];
@@ -1163,7 +1168,7 @@ void MFile::preadv(const ss_mfile_io* ios, uint32_t n) {
     size_t from = pieces.size();
     for (uint32_t i = 0; i < n; ++i)
       if (!(route_by_size && ios[i].bytes >= kSplitBytes) && !(any_medium && ios[i].bytes >= kBalanceBytes))
-        impl_->plan(ios[i].dst, ios[i].bytes, ios[i].offset, pieces, n >= kSplitBatch && (i & 1));
+        impl_->plan(ios[i].dst, ios[i].bytes, ios[i].offset, pieces, expert_batch || (n >= kSplitBatch && (i & 1)));
     if (track)
       for (size_t k = from; k < pieces.size(); ++k) flight.add_locked(pieces[k]);
   }

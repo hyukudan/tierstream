@@ -1697,19 +1697,20 @@ TEST(library_planner_equals_the_open) {
   ss_desc_free(cd);
 }
 
-// SS_DG_DISK_QUEUE_AUTO: clamp(3 x L, 4, 8) with L = the most read locations of a gated source (the source plus each
+// SS_DG_DISK_QUEUE_AUTO: clamp(6 x L, 6, 24) with L = the most read locations of a gated source (the source plus each
 // weight_dirs directory holding its stripe manifest), at most an explicit dg_disk_staging, the default staging raised
 // to the queue; no disk tier = no reader (not refused); the planner (ss_budget_in_dg_library) bills the open's readers.
 TEST(dg_disk_queue_auto) {
   // the rule
-  CHECK_EQ(ss::dg_auto_disk_queue(1, 0), 4u);
-  CHECK_EQ(ss::dg_auto_disk_queue(2, 0), 6u);
-  CHECK_EQ(ss::dg_auto_disk_queue(3, 0), 8u);
-  CHECK_EQ(ss::dg_auto_disk_queue(5, 0), 8u);  // clamped
-  CHECK_EQ(ss::dg_auto_disk_queue(0, 0), 4u);
+  CHECK_EQ(ss::dg_auto_disk_queue(1, 0), 6u);
+  CHECK_EQ(ss::dg_auto_disk_queue(2, 0), 12u);
+  CHECK_EQ(ss::dg_auto_disk_queue(3, 0), 18u);
+  CHECK_EQ(ss::dg_auto_disk_queue(4, 0), 24u);
+  CHECK_EQ(ss::dg_auto_disk_queue(5, 0), 24u);  // clamped
+  CHECK_EQ(ss::dg_auto_disk_queue(0, 0), 6u);
   CHECK_EQ(ss::dg_auto_disk_queue(3, 5), 5u);  // an explicit smaller staging caps it
   CHECK_EQ(ss::dg_auto_disk_queue(1, 1), 1u);
-  CHECK_EQ(ss::dg_auto_disk_queue(2, 200), 6u);
+  CHECK_EQ(ss::dg_auto_disk_queue(2, 200), 12u);
   CHECK_EQ(ss::dg_auto_disk_staging(0, 6), 8u);    // the default 8 ...
   CHECK_EQ(ss::dg_auto_disk_staging(0, 12), 12u);  // ... raised to a larger queue
   CHECK_EQ(ss::dg_auto_disk_staging(3, 8), 3u);    // explicit: as given
@@ -1785,14 +1786,14 @@ TEST(dg_disk_queue_auto) {
   };
   std::string wd;
   // 1, 2, 3, 4 and 5 locations, default staging
-  const uint32_t want[5] = {4, 6, 8, 8, 8};
+  const uint32_t want[5] = {6, 12, 18, 24, 24};
   for (size_t k = 0; k <= 4; ++k) {
     const ss_options o = opts(SS_DG_DISK_QUEUE_AUTO, 0, k, true, &wd);
     CHECK_EQ(ss::dg_disk_locations(d, o), uint32_t(k + 1));
     const ss::DgLayout x = ss::dg_layout(d, p3, o);
     CHECK_EQ(x.disk_queue, want[k]);
     CHECK_EQ(x.disk_locations, uint32_t(k + 1));
-    CHECK_EQ(x.S, 8u);  // the default 8 covers every AUTO queue (at most 8)
+    CHECK_EQ(x.S, std::max<uint32_t>(8u, want[k]));
     CHECK_EQ(x.bounce_readers, 1u + want[k]);
     planner_equals_open(o, x);
   }
@@ -1808,7 +1809,7 @@ TEST(dg_disk_queue_auto) {
   {  // a larger explicit staging leaves the AUTO queue as resolved
     const ss_options o = opts(SS_DG_DISK_QUEUE_AUTO, 16, 1, true, &wd);
     const ss::DgLayout x = ss::dg_layout(d, p3, o);
-    CHECK_EQ(x.disk_queue, 6u);
+    CHECK_EQ(x.disk_queue, 12u);
     CHECK_EQ(x.S, 16u);
     planner_equals_open(o, x);
   }
@@ -1816,7 +1817,7 @@ TEST(dg_disk_queue_auto) {
     ss_options o = opts(SS_DG_DISK_QUEUE_AUTO, 0, 0, true, &wd);
     o.weight_dirs = nullptr;
     const ss::DgLayout x = ss::dg_layout(d, p3, o);
-    CHECK_EQ(x.disk_queue, 4u);
+    CHECK_EQ(x.disk_queue, 6u);
     CHECK_EQ(x.disk_locations, 1u);
     planner_equals_open(o, x);
   }
@@ -1940,11 +1941,11 @@ TEST(dg_disk_queue_auto) {
     CHECK_EQ(ss::dg_disk_locations(m, o), 3u);
     const ss::DgDiskQueue r = ss::dg_resolve_disk_queue(m, o);
     CHECK_EQ(r.locations, 3u);
-    CHECK_EQ(r.queue, 8u);
-    CHECK_EQ(r.staging, 8u);
+    CHECK_EQ(r.queue, 18u);
+    CHECK_EQ(r.staging, 18u);
     m.layers[1].n_units = 0;  // b.bin no longer gated: a.bin's 2 (its own directory and the repeat not counted)
     CHECK_EQ(ss::dg_disk_locations(m, o), 2u);
-    CHECK_EQ(ss::dg_resolve_disk_queue(m, o).queue, 6u);
+    CHECK_EQ(ss::dg_resolve_disk_queue(m, o).queue, 12u);
     o.dg_disk_queue = 0;  // explicit: nothing counted
     CHECK_EQ(ss::dg_resolve_disk_queue(m, o).locations, 0u);
   }

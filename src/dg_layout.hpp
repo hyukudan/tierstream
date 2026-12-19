@@ -35,7 +35,7 @@ struct DgLayout {
   // landings (dg_landing_blocks): L pinned landing blocks (only with a file tier in the plan: F > 0), block indices
   // blocks + S .. blocks + S + L - 1; landing reads running at most (the pool's cap); the TTL in tokens (0: expiry at
   // the target layer); a landing read's chunk bytes (0: one whole read, dg_landing_chunk 0xFFFFFFFF)
-  uint32_t L = 0, landing_queued = 1, landing_ttl = 0, landing_chunk = 4u << 20;
+  uint32_t L = 0, landing_queued = 1, landing_ttl = 0, landing_chunk = 0;
   bool disk_tier = false, disk_prefetch = false;
   std::vector<uint8_t> disk;
   uint32_t persistent_slots = 0, slots = 0, guard_slot = 0, blocks = 0;

@@ -549,6 +549,25 @@ TEST(mfile_subexpert_three_locations_and_guard) {
       CHECK_EQ(after.fallback_bytes, 0u);
     }
   }
+  // stripe-v2 / 3-location: never runs single-drive kSingleEvery probes and never trips split_off_until.
+  f->test_delay(1, 5000);
+  for (int i = 0; i < 20; ++i) {
+    auto before = counters(*f);
+    CHECK(t.equal(*f, 0, unit));
+    auto after = counters(*f);
+    CHECK(after.bytes[1] > before.bytes[1]);
+    CHECK(after.bytes[2] > before.bytes[2]);
+    CHECK(!f->test_split_off());
+  }
+  // DgReadPool::read_striped bypasses stripe_workers_ on stripe-v2 (expert_bytes != 0).
+  MFileSource sf(f);
+  Buffer out(unit);
+  DgReadPool pool(3);
+  const DgReadPool::Range range{&sf, out.p, 0, unit};
+  bool striped = true;
+  auto h = pool.submit([&] { striped = pool.read_striped(&range, 1, 3); });
+  pool.wait(h);
+  CHECK(!striped);
 }
 
 TEST(mfile_size_rule_routing) {
@@ -569,17 +588,17 @@ TEST(mfile_size_rule_routing) {
     CHECK_EQ(large.bytes[0] - small.bytes[0], C);
     std::vector<std::unique_ptr<Buffer>> pages;  // Buffer owns raw aligned memory: never copied
     std::vector<ss_mfile_io> ios;
-    // 64 pages on stripe chunks (odd chunks, 4 KiB apart inside them)
-    for (int i = 0; i < 64; ++i) pages.push_back(std::make_unique<Buffer>(4096));
-    for (int i = 0; i < 64; ++i) ios.push_back({pages[size_t(i)]->p, uint64_t(2 * (i % 19) + 1) * C + uint64_t(i / 19) * 4096, 4096});
-    f->preadv(ios.data(), 63);
+    // 16 pages on stripe chunks (odd chunks, 4 KiB apart inside them)
+    for (int i = 0; i < 16; ++i) pages.push_back(std::make_unique<Buffer>(4096));
+    for (int i = 0; i < 16; ++i) ios.push_back({pages[size_t(i)]->p, uint64_t(2 * (i % 19) + 1) * C + uint64_t(i / 19) * 4096, 4096});
+    f->preadv(ios.data(), 15);
     auto short_batch = counters(*f);
     CHECK_EQ(short_batch.bytes[1], large.bytes[1]);
-    f->preadv(ios.data(), 64);
+    f->preadv(ios.data(), 16);
     auto batch = counters(*f);
-    CHECK_EQ(batch.bytes[1] - short_batch.bytes[1], uint64_t(32 * 4096));
-    CHECK_EQ(batch.bytes[0] - short_batch.bytes[0], uint64_t(32 * 4096));
-    for (int i = 0; i < 64; ++i)
+    CHECK_EQ(batch.bytes[1] - short_batch.bytes[1], uint64_t(8 * 4096));
+    CHECK_EQ(batch.bytes[0] - short_batch.bytes[0], uint64_t(8 * 4096));
+    for (int i = 0; i < 16; ++i)
       CHECK(std::memcmp(pages[size_t(i)]->p, t.bytes.data() + uint64_t(2 * (i % 19) + 1) * C + uint64_t(i / 19) * 4096, 4096) == 0);
     CHECK_EQ(batch.fallback_bytes, uint64_t(0));
     for (int l = 0; l < 2; ++l) CHECK_EQ(f->test_inflight(l), uint64_t(0));
