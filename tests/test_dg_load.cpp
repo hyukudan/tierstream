@@ -33,8 +33,8 @@ TEST(uma_hint_bounces) {
   auto h = ss::dg_host_bytes(40, 18800640, 18800640, 4096, in.dg_bounce_request,
                              in.dg_disk_queue, 0, in.dg_landing_blocks);
   CHECK_EQ(h.bounce_readers, 33u);
-  CHECK_EQ(h.bounce, 4ull * 4096);
-  CHECK(h.bounce_total() < (1ull << 20));
+  CHECK_EQ(h.bounce, 1ull << 20);
+  CHECK_EQ(h.bounce_total(), 33ull << 20);
 }
 
 struct Fixture {

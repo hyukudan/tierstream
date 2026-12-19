@@ -437,7 +437,7 @@ struct MFile::Impl {
 
   void primary_read(const Piece& p) {
     auto start = Clock::now();
-    uint64_t got = locs[0]->file->read_split(p.dst, p.bytes, p.logical, kSubRead, [](const char*, uint64_t) {});
+    uint64_t got = locs[0]->file->read_split(p.dst, p.bytes, p.logical, kSubRead, {});
     account(0, got, start);
     require(got >= logical_bytes(p), SS_E_IO, "short primary read");
   }
@@ -498,16 +498,20 @@ struct MFile::Impl {
     bool first = true;
     auto start = Clock::now();
     try {
-      if (fault != 1)
-        got = loc.file->read_split(p.dst, p.bytes, p.phys, kSubRead, [&](const char* part, uint64_t n) {
-          // the test hook corrupts a whole chunk only: partial reads deliberately rely on open-time verification
-          if (first && fault == 3 && whole && n) p.dst[0] ^= 1;
-          first = false;
-          uint64_t take = std::min(n, left);
-          if (take) h.update(part, size_t(take));
-          left -= take;
-        });
-      else ok = false;
+      if (fault != 1) {
+        if (!whole) {
+          got = loc.file->read_split(p.dst, p.bytes, p.phys, kSubRead, {});
+        } else {
+          got = loc.file->read_split(p.dst, p.bytes, p.phys, kSubRead, [&](const char* part, uint64_t n) {
+            // the test hook corrupts a whole chunk only: partial reads deliberately rely on open-time verification
+            if (first && fault == 3 && whole && n) p.dst[0] ^= 1;
+            first = false;
+            uint64_t take = std::min(n, left);
+            if (take) h.update(part, size_t(take));
+            left -= take;
+          });
+        }
+      } else ok = false;
     } catch (const Error&) { ok = false; }
     account(p.loc, got, start);
     if (!complete_secondary(p, got, ok, fault, whole ? h.digest() : 0)) {
@@ -1152,12 +1156,26 @@ void MFile::preadv(const ss_mfile_io* ios, uint32_t n) {
   const bool route_by_size = !expert_batch && impl_->locs.size() > 1;
   Impl::Flight flight(*impl_);
   bool any_medium = false;
-  for (uint32_t i = 0; i < n; ++i) any_medium |= route_by_size && ios[i].bytes >= kBalanceBytes && ios[i].bytes < kSplitBytes;
+  uint32_t large_count = 0;
+  for (uint32_t i = 0; i < n; ++i) {
+    any_medium |= route_by_size && ios[i].bytes >= kBalanceBytes && ios[i].bytes < kSplitBytes;
+    if (route_by_size && ios[i].bytes >= kSplitBytes) ++large_count;
+  }
+  const bool single_large = large_count == 1 && n == 1;
+  const bool any_large = large_count > 0 && !single_large;
   const bool track = impl_->track_small();
   {
     Impl::Route r = any_medium ? impl_->route_large_shares() : Impl::Route{};
+    Impl::Route rl = any_large ? impl_->route_large() : Impl::Route{};
     std::unique_lock<std::mutex> lock(impl_->plan_mu, std::defer_lock);
-    if (any_medium || track) lock.lock();
+    if (any_medium || any_large || track) lock.lock();
+    if (any_large)
+      for (uint32_t i = 0; i < n; ++i)
+        if (ios[i].bytes >= kSplitBytes) {
+          size_t first = pieces.size();
+          impl_->plan(ios[i].dst, ios[i].bytes, ios[i].offset, pieces, rl.split, &rl.share);
+          for (size_t k = first; k < pieces.size(); ++k) flight.add_locked(pieces[k]);
+        }
     if (any_medium)
       for (uint32_t i = 0; i < n; ++i)
         if (ios[i].bytes >= kBalanceBytes && ios[i].bytes < kSplitBytes) {
@@ -1181,7 +1199,7 @@ void MFile::preadv(const ss_mfile_io* ios, uint32_t n) {
       for (uint32_t i = 0; i < n; ++i)
         if (on && ios[i].bytes >= kSplitBytes) m.read_large(ios[i].dst, ios[i].bytes, ios[i].offset);
     }
-  } large{*impl_, ios, n, route_by_size};
+  } large{*impl_, ios, n, single_large};
 #if defined(_WIN32)
   // Large pieces go to their drives' pools (concurrent sub-reads, the whole-chunk hash on the reader threads); the small
   // ones (record pages) are issued from this thread, all at once. Every pool job is waited for before returning.

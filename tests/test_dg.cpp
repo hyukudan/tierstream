@@ -8499,7 +8499,37 @@ TEST(dg_three_way_demand_bytes) {
   CHECK(striped);
   CHECK_EQ(src.completed.load(), 3);
   CHECK_EQ(std::memcmp(out.p, src.data.data(), bytes), 0);
-  CHECK(!pool.read_striped(&range, 1, 2));
+  CHECK(!pool.read_striped(&range, 1, 1));
+  {
+    src.started.store(0);
+    src.completed.store(0);
+    // 2-way striping splits across 2 slices (1 worker + caller).
+    struct TwoWay final : ts::SourceFile {
+      const std::vector<char>& data;
+      mutable std::atomic<int> started{0}, completed{0};
+      explicit TwoWay(const std::vector<char>& d) : data(d) {}
+      uint64_t size() const override { return data.size(); }
+      bool direct() const override { return true; }
+      ts::FileIdentity identity() const override { return {}; }
+      uint64_t pread(void* dst, uint64_t n, uint64_t off) const override {
+        ++started;
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (started < 2 && std::chrono::steady_clock::now() < until) std::this_thread::yield();
+        if (started < 2 || n % 4096 || off % 4096 || uintptr_t(dst) % 4096) return 0;
+        std::memcpy(dst, data.data() + off, size_t(n));
+        ++completed;
+        return n;
+      }
+    } src2(src.data);
+    std::memset(out.p, 0, bytes);
+    const ts::DgReadPool::Range range2{&src2, out.p, 0, bytes};
+    bool striped2 = false;
+    auto h2 = pool.submit([&] { striped2 = pool.read_striped(&range2, 1, 2); });
+    pool.wait(h2);
+    CHECK(striped2);
+    CHECK_EQ(src2.completed.load(), 2);
+    CHECK_EQ(std::memcmp(out.p, src.data.data(), bytes), 0);
+  }
   constexpr size_t half = bytes / 2;
   const ts::DgReadPool::Range reverse[] = {{&src, out.p, half, half}, {&src, out.p + half, 0, half}};
   CHECK(pool.read_striped(reverse, 2, 3));

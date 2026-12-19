@@ -259,13 +259,15 @@ bool DgCore::clean_victim(uint32_t k, const std::vector<uint8_t>* hold) {
     return clean_now();
   if (!hold && !cold_.empty() && free_blocks_.empty()) return true;
   if (!free_blocks_.empty()) return false;
-  uint32_t best = frequency(k), victim = kNone;
-  for (uint32_t h = htail_; best && h != kNone; h = e_[h].hprev) {
+  uint32_t best = frequency(k), victim = kNone, sampled = 0;
+  for (uint32_t h = htail_; best && h != kNone && sampled < 16; h = e_[h].hprev) {
     if (hold && (*hold)[h]) continue;
+    ++sampled;
     const uint32_t score = frequency(h);
     if (score < best) {
       best = score;
       victim = h;
+      if (!best) break;
     }
   }
   if (victim == kNone) return true;
