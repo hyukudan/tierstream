@@ -776,7 +776,7 @@ class DgCore {
   void* finish_deferred_front();             // the front's remaining parts, then record_deferred_front(false)
   void force_free_slot();
   int32_t take_bank_slot(uint32_t g);
-  bool hotpin() const { return c_.hotpin && c_.disk_tier && c_.scored && !c_.no_admit; }
+  bool hotpin() const { return c_.hotpin && c_.disk_tier && c_.scored && !(spec_mode_ ? original_no_admit_ : c_.no_admit); }
   uint32_t frequency(uint32_t k) const;
   uint32_t decayed(const Entry& x, uint32_t heat, uint32_t half_life) const;
   int32_t promote_block(uint32_t prior);
@@ -898,10 +898,11 @@ class DgCore {
   bool open_rate_set_ = false, reset_failed_ = false;
   void discard_candidates();
   ResidentResult place_units(uint32_t, const std::vector<uint32_t>&, const std::vector<uint32_t>&);
-  bool spec_mode_ = false, original_no_admit_ = false;
+  bool spec_mode_ = false, original_no_admit_ = false, spec_in_place_ = false;
+  uint32_t pending_candidates_ = 0;
   ts_dg_admit_stats admit_{};
   std::vector<uint8_t> candidates_;
-  std::vector<uint32_t> cached_banks_, cached_stages_, cached_lands_;
+  std::vector<uint32_t> cached_banks_, cached_stages_, cached_lands_, spec_coming_;
   DgConfig c_;
   DgTransport* t_;
   std::vector<uint32_t> base_;  // unit_base, n_gated + 1

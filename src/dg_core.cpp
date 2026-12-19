@@ -1743,7 +1743,8 @@ bool DgCore::fetch_impl(uint32_t g, uint32_t unit, bool prefetch, bool budgeted,
       if (stage < 0) stage = take_stage();
       const auto t0 = std::chrono::steady_clock::now();
       ReadScope request({prefetch ? ReadClass::Hint : ReadClass::Demand, ReadClock::now()});
-      if (spec_mode_ && t_->stages_payload()) cached_stages_[uint32_t(stage) - c_.blocks] = k;
+      if (spec_mode_ && t_->stages_payload() && uint32_t(stage) >= c_.blocks)
+        cached_stages_[uint32_t(stage) - c_.blocks] = k;
       h = t_->read_slot_begin(k, stage, slot);
       st_.disk_read_ns += uint64_t(
           std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
@@ -1766,7 +1767,7 @@ bool DgCore::fetch_impl(uint32_t g, uint32_t unit, bool prefetch, bool budgeted,
     // Keep the published tier at file until finish_pending submits the copy.
     table_[k] = slot;  // write_entry marks the range at completion
   } else if (x.home == Home::Landed) {  // its landing block is free again once this copy's event completed
-    if (!prefetch) {
+    if (!prefetch && !spec_mode_) {
       x.block = filter ? promote_block(repeat ? prior : 0) : warm_block();
       if (filter && x.block >= 0) ++st_.ram_promotions;
     }
@@ -1825,7 +1826,8 @@ bool DgCore::fetch_impl(uint32_t g, uint32_t unit, bool prefetch, bool budgeted,
     if (spec_mode_) {
       cached_banks_[size_t(slot) - bank_first_] = k;
       if (!candidates_[k]) {
-        candidates_[k] = 1;
+        candidates_[k] = disk ? uint8_t(2) : uint8_t(1);
+        ++pending_candidates_;
         ++admit_.deferred;
       }
     }
@@ -1835,6 +1837,11 @@ bool DgCore::fetch_impl(uint32_t g, uint32_t unit, bool prefetch, bool budgeted,
     ++lc_[g].bank_serves;
   } else {
     x.home = Home::Coming;
+    if (spec_in_place_ && !prefetch && !candidates_[k]) {
+      candidates_[k] = uint8_t(3);
+      ++pending_candidates_;
+      ++admit_.deferred;
+    }
     if (mut_ == kEarlySourceFree && x.block >= 0) free_blocks_.push_back(x.block);
     coming_.push_back(k);
     push_front(k);
@@ -2314,7 +2321,7 @@ void DgCore::end_token(const std::vector<uint32_t>& keep, uint32_t rows) {
       --on_device_;
     }
   }
-  if (!coming_.empty() && (filter || (c_.scored && c_.scored.hysteresis && lm_g_ == kNone &&
+  if (!coming_.empty() && !spec_in_place_ && (filter || (c_.scored && c_.scored.hysteresis && lm_g_ == kNone &&
                                       (!c_.scored_auto || rows > 1)))) {
     const size_t available = free_slots_.size() + pending_writebacks() + borrowed;
     if (available < c_.spare_target) {
@@ -2386,6 +2393,17 @@ void DgCore::end_token(const std::vector<uint32_t>& keep, uint32_t rows) {
       }
       continue;
     }
+    if (spec_in_place_ && candidates_[k] == uint8_t(3) && !kept(k)) {
+      x.pf_kind = 0;
+      x.pf_late = false;
+      x.via_prefetch = false;
+      if (x.pf_done) {
+        event_pool_.push_back(x.pf_done);
+        x.pf_done = nullptr;
+      }
+      spec_coming_.push_back(k);
+      continue;
+    }
     x.pf_kind = 0;
     x.pf_late = false;
     x.home = Home::Device;
@@ -2424,9 +2442,9 @@ void DgCore::end_token(const std::vector<uint32_t>& keep, uint32_t rows) {
   // the device, coverage kept). Only the accepted list feeds the write-backs below. (A kept unused prefetch was admitted
   // above, not reverted: a kept unit on the device stays there.)
   // dg_no_admit: nothing was admitted, no boundary evicts (placement changes only through rounds / make_resident)
-  const bool select = !c_.no_admit;
+  const bool select = !c_.no_admit && spec_coming_.empty();
   const bool layer_token = lm_g_ != kNone;
-  const bool want_score = filter || (select && c_.scored && (!c_.scored_auto || rows > 1));
+  const bool want_score = select && (filter || (c_.scored && (!c_.scored_auto || rows > 1)));
   // A layer this token did not export (begin_token's run) was never served or ranked: it is ranked here from its
   // unchanged history (the bounded selector only needs it closed), so every list is this token's as after a full one.
   // Multipart scoring uses the bounded selector directly, without ranked lists.
@@ -2550,8 +2568,8 @@ void DgCore::end_token(const std::vector<uint32_t>& keep, uint32_t rows) {
   // (The new victims are queued first, behind the old ones: a failed copy leaves every victim with its record.)
   // File homes, when merged, are discards: no block, no write-back, outside pending and the credit.
   const size_t n_old = deferred_.size(), carry = std::max(n_evict, prev_evict_);
-  const size_t n_flush = n_old > carry ? n_old - carry : 0;
-  prev_evict_ = n_evict;
+  const size_t n_flush = (spec_coming_.empty() && n_old > carry) ? n_old - carry : 0;
+  if (spec_coming_.empty()) prev_evict_ = n_evict;
   credit_ = 0;
   for (size_t i = 0; c_.wb_defer && i < n_evict; ++i) {
     const uint32_t k = victims_[i];
@@ -3014,11 +3032,27 @@ void DgCore::promote_prompt(uint32_t g, const std::vector<uint32_t>& ids, const 
 }
 
 void DgCore::discard_candidates() {
+  if (!spec_coming_.empty()) {
+    for (uint32_t k : spec_coming_) {
+      Entry& x = e_[k];
+      if (x.home != Home::Coming) continue;
+      free_slots_.push_back(x.slot);
+      to_lower(k);
+      set_entry(k, -1);
+      unlink(k);
+      --on_device_;
+    }
+    spec_coming_.clear();
+    upload();
+  }
   admit_.discarded = admit_.deferred - admit_.committed;
-  std::fill(candidates_.begin(), candidates_.end(), uint8_t(0));
-  std::fill(cached_banks_.begin(), cached_banks_.end(), kNone);
-  std::fill(cached_stages_.begin(), cached_stages_.end(), kNone);
-  std::fill(cached_lands_.begin(), cached_lands_.end(), kNone);
+  if (pending_candidates_) {
+    std::fill(candidates_.begin(), candidates_.end(), uint8_t(0));
+    std::fill(cached_banks_.begin(), cached_banks_.end(), kNone);
+    std::fill(cached_stages_.begin(), cached_stages_.end(), kNone);
+    std::fill(cached_lands_.begin(), cached_lands_.end(), kNone);
+    pending_candidates_ = 0;
+  }
 }
 
 void DgCore::set_deferred(bool enable) {
@@ -3026,29 +3060,215 @@ void DgCore::set_deferred(bool enable) {
   if (enable) {
     require(c_.bank_slots >= c_.max_ids, SS_E_CAPACITY, "deferred admission needs full demand banks");
     require(!c_.prefill_ring, SS_E_UNSUPPORTED, "deferred admission needs persistent decode slots");
-    candidates_.resize(keys_);
-    cached_banks_.resize(bank_key_.size());
-    cached_stages_.resize(stage_ev_.size());
-    cached_lands_.resize(land_owner_.size());
+    candidates_.assign(keys_, uint8_t(0));
+    cached_banks_.assign(bank_key_.size(), kNone);
+    cached_stages_.assign(stage_ev_.size(), kNone);
+    cached_lands_.assign(land_owner_.size(), kNone);
+    pending_candidates_ = 0;
     original_no_admit_ = c_.no_admit;
   }
   discard_candidates();
+  const bool in_place = enable && c_.hotpin && c_.disk_tier && c_.scored && !original_no_admit_;
   spec_mode_ = enable;
-  c_.no_admit = enable || original_no_admit_;
+  spec_in_place_ = in_place;
+  c_.no_admit = (enable && !in_place) || original_no_admit_;
 }
 
 void DgCore::commit_admit(const ts_dg_unit* ids, unsigned n, const std::vector<uint32_t>& kept) {
   require(!reset_failed_, SS_E_BACKEND, "deferred admission: poisoned cache");
   require(spec_mode_ && (!n || ids) && n <= keys_ && !leased(), SS_E_INVALID, "invalid admission request");
+  if (!n || !pending_candidates_) {
+    discard_candidates();
+    return;
+  }
   std::vector<uint32_t> accepted;
+  accepted.reserve(std::min<unsigned>(n, pending_candidates_));
+  std::vector<uint8_t> seen(keys_, 0);
   for (unsigned i = 0; i < n; ++i) {
     const auto g = uint32_t(ids[i].gated), u = uint32_t(ids[i].unit);
-    require(g < gated() && u < units(g) && candidates_[key(g, u)], SS_E_INVALID, "expected a deferred miss");
-    accepted.push_back(key(g, u));
+    require(g < gated() && u < units(g), SS_E_INVALID, "expected a deferred miss");
+    const uint32_t k = key(g, u);
+    require(!seen[k], SS_E_INVALID, "ss_dg_commit_admit: duplicate id " + std::to_string(u));
+    seen[k] = 1;
+    if (!candidates_[k]) continue;
+    accepted.push_back(k);
   }
-  if (n) {
-    // All layers share a single capacity check, protected set and table upload.
-    place_units(kNone, accepted, kept);
+  if (!spec_in_place_) {
+    if (!accepted.empty()) {
+      // All layers share a single capacity check, protected set and table upload.
+      place_units(kNone, accepted, kept);
+    }
+    discard_candidates();
+    return;
+  }
+
+  // HotPin in-place deferred commit:
+  // 1. Credit verified demand heat for accepted candidates only (rejected drafts get 0 heat).
+  // 2. Admit accepted spec_coming_ units in-place (zero extra copies!) and revert rejected ones
+  //    in-place (zero evictions, zero writebacks!).
+  // 3. Refill spare_target asynchronously via the normal dg_wb_defer path (zero sync stalls!).
+  const uint32_t weight = win_w_.empty() ? 3500 : demand_weight;
+  for (uint32_t k : accepted) {
+    Entry& x = e_[k];
+    const bool ghost = x.dropped_epoch && epoch_ - x.dropped_epoch <= frequency_interval_ / 4;
+    x.dropped_epoch = 0;
+    x.hits = x.demand_epoch && epoch_ - x.demand_epoch <= frequency_interval_ / 4 ? 2 : 1;
+    if (ghost) {
+      x.heat = decayed(x, x.heat, 512) + demand_weight;
+      x.fast_heat = decayed(x, x.fast_heat, 24) + demand_weight;
+    }
+    x.heat = uint32_t(std::min<uint64_t>(UINT32_MAX - demand_weight,
+        uint64_t(decayed(x, x.heat, 512)) + weight));
+    x.fast_heat = uint32_t(std::min<uint64_t>(UINT32_MAX - demand_weight,
+        uint64_t(decayed(x, x.fast_heat, 24)) + weight));
+    x.score_epoch = epoch_;
+    x.demand_epoch = epoch_;
+  }
+
+  bool dirty_table = false;
+  if (!spec_coming_.empty()) {
+    for (uint32_t k : spec_coming_) {
+      Entry& x = e_[k];
+      if (x.home != Home::Coming) continue;
+      if (seen[k]) {
+        x.home = Home::Device;
+        finish_source(x, free_blocks_);
+        candidates_[k] = 0;
+        ++admit_.committed;
+        ++admit_.reused;
+      } else {
+        free_slots_.push_back(x.slot);
+        to_lower(k);
+        set_entry(k, -1);
+        unlink(k);
+        --on_device_;
+        dirty_table = true;
+      }
+    }
+    spec_coming_.clear();
+  }
+  // Preserve RAM residency heat for rejected misses already homed in Host RAM
+  // so subsequent prefill does not evict them back to NVMe disk; VRAM admission
+  // remains strictly accepted-only (rejected spec_coming_ units were reverted above).
+  for (uint32_t k = 0; k < keys_; ++k) {
+    if (!candidates_[k] || seen[k]) continue;
+    Entry& x = e_[k];
+    if (x.home == Home::Host && x.cold_index == kNone) {
+      x.heat = uint32_t(std::min<uint64_t>(UINT32_MAX - demand_weight,
+          uint64_t(decayed(x, x.heat, 512)) + weight));
+      x.fast_heat = uint32_t(std::min<uint64_t>(UINT32_MAX - demand_weight,
+          uint64_t(decayed(x, x.fast_heat, 24)) + weight));
+      x.score_epoch = epoch_;
+    }
+  }
+
+  // Landing-prefetch fallback: if an accepted unit was served from a prefetched
+  // landing block (bypassed to bank during the token), promote it from cached_lands_.
+  if (!cached_lands_.empty()) {
+    std::vector<uint32_t> admit_now;
+    for (uint32_t k : accepted) {
+      if (e_[k].home == Home::Device || !candidates_[k]) continue;
+      bool in_land = false;
+      for (uint32_t ck : cached_lands_) if (ck == k) { in_land = true; break; }
+      if (in_land) admit_now.push_back(k);
+    }
+    if (!admit_now.empty()) {
+      place_units(kNone, admit_now, kept);
+      dirty_table = false;  // place_units already uploaded
+    }
+  }
+
+  // Asynchronous spare refill matching end_token() when accepted in-place units consumed spares.
+  const size_t base = free_slots_.size() + pending_writebacks();
+  if (base < c_.spare_target) {
+    std::vector<uint8_t> keep_mask;
+    if (!kept.empty()) {
+      keep_mask.assign(keys_, 0);
+      for (uint32_t k : kept)
+        if (k < keys_) keep_mask[k] = 1;
+    }
+    auto is_kept = [&](uint32_t k) { return fixed(k) || (!keep_mask.empty() && keep_mask[k]); };
+    auto eligible = [&](uint32_t k) {
+      const Entry& x = e_[k];
+      return x.home == Home::Device && !x.wb_pending && !is_kept(k);
+    };
+    victims_.clear();
+    select_scored(c_.spare_target - base, eligible, true);
+    for (const ScoreCand& cd : select_heap_) {
+      const uint32_t k = cd.key;
+      Entry& x = e_[k];
+      const bool clean = !x.backed && clean_victim(k);
+      if (x.backed || clean || (free_blocks_.empty() && !drop_host_coldest() && c_.disk_tier)) {
+        if (x.backed) ++st_.inclusive_drops;
+        else ++st_.disk_discards;
+        if (clean) {
+          count_clean();
+          x.dropped_epoch = epoch_;
+        }
+        unlink(k);
+        --on_device_;
+        free_slots_.push_back(x.slot);
+        to_lower(k);
+        set_entry(k, -1);
+        ++st_.evicted;
+        ++lc_[gated_of(k)].evicted;
+        ++st_.scored_victims;
+        dirty_table = true;
+        continue;
+      }
+      if (free_blocks_.empty()) {
+        ++st_.evict_short;
+        break;
+      }
+      const int32_t b = free_blocks_.back();
+      free_blocks_.pop_back();
+      unlink(k);
+      --on_device_;
+      x.home = Home::Evicting;
+      x.block = b;
+      x.wb_pending = true;
+      set_entry(k, -1);
+      victims_.push_back(k);
+      ++st_.scored_victims;
+      dirty_table = true;
+    }
+    if (dirty_table) {
+      upload();
+      dirty_table = false;
+    }
+    const size_t n_evict = victims_.size();
+    const size_t n_old = deferred_.size(), carry = std::max(n_evict, prev_evict_);
+    const size_t n_flush = n_old > carry ? n_old - carry : 0;
+    prev_evict_ = n_evict;
+    credit_ = 0;
+    for (size_t i = 0; c_.wb_defer && i < n_evict; ++i) {
+      const uint32_t k = victims_[i];
+      Entry& x = e_[k];
+      deferred_.push_back({k, x.slot, x.block, 0, 0});
+      ++st_.wb_deferred;
+      ++st_.evicted;
+      ++lc_[gated_of(k)].evicted;
+    }
+    size_t n_issued = 0;
+    const uint64_t issued0 = st_.wb_issued_bytes;
+    for (; n_issued < n_flush; ++n_issued) finish_deferred_front();
+    st_.wb_boundary_flushed += n_issued;
+    st_.wb_boundary_flushed_bytes += st_.wb_issued_bytes - issued0;
+    for (size_t i = 0; !c_.wb_defer && i < n_evict; ++i, ++n_issued) {
+      const uint32_t k = victims_[i];
+      Entry& x = e_[k];
+      t_->d2h(x.slot, x.block);
+      st_.expert_d2h_bytes += unit_bytes_;
+      void* ev = event();
+      t_->record(ev, DgTransport::kD2h);
+      wbs_.push_back({k, x.slot, x.block, ev, false, unit_bytes_});
+      outstanding_ += unit_bytes_;
+      st_.wb_issued_bytes += unit_bytes_;
+      ++st_.evicted;
+      ++lc_[gated_of(k)].evicted;
+    }
+  } else if (dirty_table) {
+    upload();
   }
   discard_candidates();
 }
@@ -3115,7 +3335,7 @@ DgCore::ResidentResult DgCore::place_units(uint32_t g, const std::vector<uint32_
   require(c_.disk_tier || need <= free_after || free_after + free_blocks_.size() + discarded > 0, SS_E_CAPACITY,
           "ss_dg_make_resident: no free slot and no free pinned block to start the write-backs");
   stamp_room("ss_dg_make_resident");
-  if (hotpin() && !ids.empty() && prompt_pass_.empty()) {
+  if (!spec && hotpin() && !ids.empty() && prompt_pass_.empty()) {
     cold_.reserve(c_.home_blocks);
     last_pass_.reserve(keys_);
     prompt_heat_.reserve(keys_);
@@ -3237,7 +3457,7 @@ DgCore::ResidentResult DgCore::place_units(uint32_t g, const std::vector<uint32_
     recent.done[in_pos.at(k)] = 1;  // the most recent, at the call's exit
     ++on_device_;
     if (spec) {
-      if (c_.scored && x.demand_epoch != epoch_) {
+      if (c_.scored && !hotpin() && x.demand_epoch != epoch_) {
         x.hits = uint16_t(std::min(65535u, frequency(k) + 1));
         x.dropped_epoch = 0;
       }
@@ -3315,7 +3535,8 @@ DgCore::ResidentResult DgCore::place_units(uint32_t g, const std::vector<uint32_
     while (next < in.size()) {
       // no free slot: evict the next victims (as many as the remaining units need and the blocks allow)
       const bool evict = free_slots_.empty() && pending_slots.empty();
-      while (evict && vi < victims.size() && free_slots_.size() + wb.size() + pending_slots.size() < in.size() - next) {
+      const size_t evict_cap = (spec && hotpin() && free_blocks_.empty() && !c_.inclusive) ? 1u : (in.size() - next);
+      while (evict && vi < victims.size() && free_slots_.size() + wb.size() + pending_slots.size() < evict_cap) {
         const uint32_t v = victims[vi];
         Entry& x = e_[v];
         if (!x.backed && free_blocks_.empty() && !released.empty()) {  // the blocks of the copies already enqueued
@@ -3500,7 +3721,7 @@ DgCore::ResidentResult DgCore::place_units(uint32_t g, const std::vector<uint32_
   account();
   // make_resident has no token offsets. Use successive batches of the same
   // layer as the prompt clock so different layers receive equal weight.
-  if (hotpin() && !ids.empty()) {
+  if (!spec && hotpin() && !ids.empty()) {
     if (prompt_pass_.empty()) {
       last_pass_.assign(keys_, 0);
       prompt_heat_.assign(keys_, 0);
