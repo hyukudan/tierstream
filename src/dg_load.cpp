@@ -500,16 +500,20 @@ uint64_t dg_read_unit_chunk(const Desc& d, const std::vector<std::unique_ptr<Sou
     const uint64_t F = part.offset + uint64_t(c.unit) * part.stride;
     require(F + part.bytes <= f.size(), SS_E_IO, "unit (" + std::to_string(c.layer) + ", " + std::to_string(c.unit) +
                                                      ") part " + part.name + " is past the end of its source");
-    // the step: the chunk in whole alignment units; on a re-checking session whole stripe chunks
-    uint64_t step = std::max(al, c.chunk / al * al);
-    uint64_t boundary = ((F + c.at) / step + 1) * step;
-    if (const uint64_t bytes = f.verify_grid()) {
-      const auto session = f.session();
-      const StripeGrid grid = session ? session->stripe_grid() : StripeGrid{bytes, 0};
-      const auto group = std::max<uint64_t>(1, step / bytes);
-      boundary = grid.offset((grid.index(F + c.at) / group + 1) * group);
+    // the step: the chunk in whole alignment units; on a re-checking session whole stripe chunks.
+    // 0 or 0xFFFFFFFFu reads the whole part in one call (still bounded by matrix prefix/order below).
+    uint64_t end = part.bytes;
+    if (c.chunk && c.chunk != 0xFFFFFFFFu) {
+      uint64_t step = std::max(al, c.chunk / al * al);
+      uint64_t boundary = ((F + c.at) / step + 1) * step;
+      if (const uint64_t bytes = f.verify_grid()) {
+        const auto session = f.session();
+        const StripeGrid grid = session ? session->stripe_grid() : StripeGrid{bytes, 0};
+        const auto group = std::max<uint64_t>(1, step / bytes);
+        boundary = grid.offset((grid.index(F + c.at) / group + 1) * group);
+      }
+      end = std::min(part.bytes, boundary - F);
     }
-    uint64_t end = std::min(part.bytes, boundary - F);
     if (c.matrix && c.done < c.matrix->gate_up_bytes) {
       const auto remaining = c.matrix->gate_up_bytes - c.done;
       if (remaining < end - c.at)
@@ -757,6 +761,8 @@ bool DgReadPool::read_striped(const Range* parts, size_t count, int locations) {
     const auto& p = parts[j];
     if (p.off % page || p.bytes % page || uintptr_t(p.dst) % page || p.off > p.file->size() ||
         p.bytes > p.file->size() - p.off || p.bytes > UINT64_MAX - bytes) return false;
+    // stripe-v2 already splits each expert into per-drive chunks inside MFile; skip the extra stripe_workers_ hop.
+    if (const auto session = p.file->session(); session && session->stripe_grid().expert_bytes != 0) return false;
     bytes += p.bytes;
   }
   if (bytes < (8ull << 20)) return false;
@@ -911,8 +917,9 @@ void DgReadPool::work(uint32_t worker) {
         if (!left || error || stop) {
           j->done = true;
           j->aborted = stop;
-        } else if (j->landing && !queue_.empty()) {
-          // Park even on isolated workers until the queued demands have dispatched.
+        } else if (j->landing && !queue_.empty() && !(isolated_ && worker >= threads_n_)) {
+          // Park shared workers until queued demands dispatch; isolated hint workers stay active
+          // because MFile::Pool already prioritizes demand_ over hint_ per physical drive.
           ++j->yields;
           j->position = landing_.insert(landing_.begin(), j);
           j->queued = true;

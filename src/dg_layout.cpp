@@ -182,7 +182,7 @@ uint32_t dg_disk_locations(const Desc& d, const ss_options& o) {
 }
 
 uint32_t dg_auto_disk_queue(uint32_t locations, uint32_t staging_option) {
-  const uint32_t q = uint32_t(std::min<uint64_t>(std::max<uint64_t>(uint64_t(3) * locations, 4), 8));  // 4..8
+  const uint32_t q = uint32_t(std::min<uint64_t>(std::max<uint64_t>(uint64_t(6) * locations, 6), 24));  // 6..24
   return staging_option ? std::min(q, staging_option) : q;  // reads in flight are bounded by the staging buffers
 }
 
@@ -384,7 +384,8 @@ DgLayout dg_layout(const Desc& d, const Plan& p, const ss_options& o) {
   unsigned long ttl = 0;
   if (x.L && !x.landing_ttl)
     x.landing_ttl = env_count("DG_LANDING_TTL", 1024, &ttl) ? uint32_t(ttl) : (x.L >= 16 ? 4u : 0u);
-  x.landing_chunk = o.dg_landing_chunk == 0xFFFFFFFFu ? 0u : o.dg_landing_chunk ? o.dg_landing_chunk : 1u << 20;
+  // Default (0) uses whole-unit striped reads (0xFFFFFFFFu semantics) unless a matrix callback is registered.
+  x.landing_chunk = o.dg_landing_chunk == 0xFFFFFFFFu ? 0u : o.dg_landing_chunk;
 
   // Scored eviction: the weights, the per-layer bound and the table size (checked), the profile (every rule of its
   // format; the context loads it before the service starts).

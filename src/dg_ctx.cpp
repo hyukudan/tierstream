@@ -896,7 +896,9 @@ class DeviceDgCtx final : public DgCtx {
   void set_matrix_callback(uint64_t bytes, ts_dg_matrix_callback callback, void* user,
                            std::vector<ts_dg_matrix_span> spans, unsigned early) override {
     if (early) bytes = dg_validate_spans(spans, early, x_.unit_bytes);
-    require(!in_token_ && (!callback || (x_.L && x_.landing_chunk && transport_->pool &&
+    const uint32_t effective_chunk =
+        x_.landing_chunk ? x_.landing_chunk : (o_.dg_landing_chunk == 0xFFFFFFFFu ? 0u : (1u << 20));
+    require(!in_token_ && (!callback || (x_.L && effective_chunk && transport_->pool &&
             bytes && bytes < x_.unit_bytes)), SS_E_INVALID, "matrix readiness needs chunked landings and a valid prefix");
     require(!device_busy_ && dg_load_acquire(m_.done) == seq_ && dg_load_acquire(m_.began) == seq_,
             SS_E_INVALID, "matrix readiness requires an idle context");
@@ -931,6 +933,10 @@ class DeviceDgCtx final : public DgCtx {
     gate_up_bytes = bytes;
     matrix_callback = callback;
     matrix_user = user;
+    if (x_.L && !x_.landing_chunk && transport_ && transport_->pool) {
+      if (callback) transport_->landing_steps = make_landing_steps(effective_chunk);
+      else transport_->landing_steps = nullptr;
+    }
   }
   void prune_landings(int g, const int32_t* keep, int n) override {
     require_boundary();
@@ -1985,6 +1991,28 @@ class DeviceDgCtx final : public DgCtx {
     return dg_read_unit_chunk(d_, files_, c, b.p, b.bytes, &digest, nullptr, x_.unit_subread);
   }
 
+  std::function<std::function<uint64_t(uint32_t)>(uint32_t, char*, uint64_t*)> make_landing_steps(uint32_t chunk) {
+    return [this, chunk](uint32_t key, char* dst, uint64_t* bytes) {
+      const uint32_t g = uint32_t(std::upper_bound(x_.unit_base.begin(), x_.unit_base.end(), key) -
+                                  x_.unit_base.begin()) - 1;
+      auto c = std::make_shared<DgUnitChunks>();
+      c->layer = x_.gated[g];
+      c->unit = int(key - x_.unit_base[g]);
+      c->dst = dst;
+      c->chunk = chunk;
+      if (matrix_callback) {
+        require(matrix_generation != UINT64_MAX, SS_E_BACKEND, "matrix generation exhausted");
+        c->matrix.reset(new DgMatrixRead{++matrix_generation, gate_up_bytes, matrix_callback, matrix_user});
+        c->matrix->spans = matrix_spans;
+      }
+      const Layer& l = d_.layers[size_t(c->layer)];
+      c->hash = o_.verify_hash && !l.hash.empty();
+      *bytes = 0;
+      for (const Part& p : l.parts) *bytes += p.bytes;
+      return std::function<uint64_t(uint32_t)>([this, c](uint32_t worker) { return read_chunk(*c, worker + 1); });
+    };
+  }
+
   void read_checked(int layer, int unit, void* dst, DgLoadStats* stats = nullptr, uint32_t reader = 0, char* const* parts = nullptr) {
     const Layer& l = d_.layers[size_t(layer)];
     const bool want = o_.verify_hash && !l.hash.empty();
@@ -2348,25 +2376,7 @@ class DeviceDgCtx final : public DgCtx {
       };
       transport_->reader = [this](uint32_t key, char* dst) { transport_->pool_reader(0, key, dst); };
       if (x_.L && x_.landing_chunk)  // chunked landings: the unit's hash fed chunk by chunk, checked at its last one
-        transport_->landing_steps = [this](uint32_t key, char* dst, uint64_t* bytes) {
-          const uint32_t g = uint32_t(std::upper_bound(x_.unit_base.begin(), x_.unit_base.end(), key) -
-                                      x_.unit_base.begin()) - 1;
-          auto c = std::make_shared<DgUnitChunks>();
-          c->layer = x_.gated[g];
-          c->unit = int(key - x_.unit_base[g]);
-          c->dst = dst;
-          c->chunk = x_.landing_chunk;
-          if (matrix_callback) {
-            require(matrix_generation != UINT64_MAX, SS_E_BACKEND, "matrix generation exhausted");
-            c->matrix.reset(new DgMatrixRead{++matrix_generation, gate_up_bytes, matrix_callback, matrix_user});
-            c->matrix->spans = matrix_spans;
-          }
-          const Layer& l = d_.layers[size_t(c->layer)];
-          c->hash = o_.verify_hash && !l.hash.empty();
-          *bytes = 0;
-          for (const Part& p : l.parts) *bytes += p.bytes;
-          return std::function<uint64_t(uint32_t)>([this, c](uint32_t worker) { return read_chunk(*c, worker + 1); });
-        };
+        transport_->landing_steps = make_landing_steps(x_.landing_chunk);
       // Even whole-unit landings use separate workers and bounce buffers.
       if (x_.disk_queue > 1)
         transport_->pool = std::make_unique<DgReadPool>(x_.disk_queue, x_.landing_queued, x_.landing_chunk != 0,
