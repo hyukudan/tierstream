@@ -43,7 +43,7 @@ DWORD g_old_class = 0;
 }  // namespace
 
 DgService::DgService(DgCore* core, const DgMapped& m, const DgServiceConfig& cfg) : core_(core), m_(m), cfg_(cfg) {
-  require(cfg_.max_ids >= 1 && cfg_.max_ids <= kDgMaxIds, SS_E_INVALID, "device-gated: max ids outside 1..64");
+  require(cfg_.max_ids >= 1 && cfg_.max_ids <= kDgMaxIds, SS_E_INVALID, "device-gated: max ids outside 1..256");
   ids_.reserve(kDgMaxIds);
   pred_.reserve(kDgMaxIds);
   unranked_.reserve(core_->gated());
@@ -273,7 +273,7 @@ void DgService::serve_layer_token(uint32_t seq, uint32_t g, uint32_t parts) {
     const uint32_t n = r.n_ids;
     require(n >= 1 && n <= cfg_.max_ids && r.n_pred_promised == 0, SS_E_BACKEND,
             "device-gated: layer token part " + std::to_string(k) + " exported " + std::to_string(n) + " ids");
-    const uint64_t mask = uint64_t(r.mask_lo) | uint64_t(r.mask_hi) << 32;
+    const DgMask mask = r.mask;
     ids_.assign(r.ids, r.ids + n);
     const DgStats before = core_->stats();
     core_->set_part(k);
@@ -342,11 +342,11 @@ void DgService::serve_token(uint32_t seq) {
     require(n_pred <= kDgMaxIds && (n_pred == 0 || g + 1 < G), SS_E_BACKEND,
             "device-gated: gated layer " + std::to_string(g) + " promised " + std::to_string(n_pred) +
                 " predicted ids");
-    const uint64_t mask = uint64_t(r.mask_lo) | uint64_t(r.mask_hi) << 32;
+    const DgMask mask = r.mask;
     if (auto* e = ss_dg_capture_reserve(core_->capture_sink())) {
       *e = ss_dg_capture_event{};
-      e->kind = 1; e->seq = seq; e->layer = g; e->n_ids = n; e->mask = mask;
-      std::copy(r.ids, r.ids + n, e->ids);  // raw occurrences, before serve_demand
+      e->kind = 1; e->seq = seq; e->layer = g; e->n_ids = n; e->mask = mask.w[0];
+      std::copy(r.ids, r.ids + std::min<uint32_t>(n, 64u), e->ids);  // raw occurrences, before serve_demand
     }
     ids_.assign(r.ids, r.ids + n);
     const DgStats before = core_->stats();

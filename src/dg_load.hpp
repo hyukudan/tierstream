@@ -295,8 +295,8 @@ class DgReadPool {
   bool can_land() {
     std::lock_guard<std::mutex> lk(mu_);
     if (isolated_) return queue_.empty() && landing_.size() + landing_running_ < landing_cap_;
-    // No backlog, and leave capacity for another demand even at adaptive depth.
-    return queue_.empty() && landing_.empty() && running_ + 1 < limit_ &&
+    // Permit bounded queued hints alongside queued demand while leaving capacity for another demand.
+    return landing_.size() < landing_cap_ && running_ + 1 < limit_ &&
            (reserve_ ? landing_running_ : running_) < landing_cap_;
   }
   // dg_disk_queue_adapt: demand reads dispatched at the controller's depth (1 or threads) instead of every thread;

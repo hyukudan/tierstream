@@ -18,6 +18,8 @@ ss.h-sha256 80a072a5577b80772ab8d3c60c811e8de2734436e014aac872be6eff5888590c
 ss.h-sha256 a759d5315b8aac3d080050964244abd0bb52af9de638bece30f1ec7ec05f438d
 # integrate-1026 (additive: wbsched / winpf / persist fields first, then hostfix's exclusive_discard after dg_prior; diff persist-all + hostfix)
 ss.h-sha256 12f6307a19b3beb29e74b067b51accfd1f2a3c67e5e781640fe560feb20a8bcd
+# pr/ts-top5-io-ring (SS_DG_MAX_IDS widened from 64 to 256)
+ss.h-sha256 e7c01b13dca4f5f31d829875e92d5be00007b235d391cc6923bd6894634f7b3d
 abi ss_abi_version
 abi ss_acquire
 abi ss_acquire_groups

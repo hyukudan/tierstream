@@ -67,13 +67,13 @@ __global__ void begin_kernel(Dev d) {
   *reinterpret_cast<volatile uint32_t*>(d.began) = seq;
 }
 
-__global__ __launch_bounds__(64) void export_kernel(Dev d, uint32_t g, const int32_t* ids, uint32_t n, uint32_t n_pred) {
-  __shared__ unsigned long long mask, unique, file;
-  __shared__ uint32_t routed[64];
+__global__ __launch_bounds__(256) void export_kernel(Dev d, uint32_t g, const int32_t* ids, uint32_t n, uint32_t n_pred) {
+  __shared__ unsigned long long mask[4], unique[4], file[4];
+  __shared__ uint32_t routed[256];
   __shared__ uint32_t bad;
   const uint32_t t = threadIdx.x;
   if (t == 0) {
-    mask = unique = file = 0ull;
+    for (uint32_t w = 0; w < 4; ++w) mask[w] = unique[w] = file[w] = 0ull;
     bad = 0u;
   }
   __syncthreads();
@@ -86,33 +86,32 @@ __global__ __launch_bounds__(64) void export_kernel(Dev d, uint32_t g, const int
     if (id >= units)
       atomicExch(&bad, 1u);  // never looked up; the service fails the token too
     else if (ld_acquire_sys(d.slot_of + base + id) < 0)
-      atomicOr(&mask, 1ull << t);
+      atomicOr(&mask[t >> 6], 1ull << (t & 63u));
   }
   __syncthreads();
   // Preserve the occurrence mask for demand. Count each missed key only once,
   // even when a concurrent promotion changes its slot between two lookups.
-  if (mask & (1ull << t)) {
+  if (mask[t >> 6] & (1ull << (t & 63u))) {
     bool first = true;
     for (uint32_t j = 0; j < t; ++j)
-      if ((mask & (1ull << j)) && routed[j] == routed[t]) first = false;
+      if ((mask[j >> 6] & (1ull << (j & 63u))) && routed[j] == routed[t]) first = false;
     if (first) {
-      atomicOr(&unique, 1ull << t);
+      atomicOr(&unique[t >> 6], 1ull << (t & 63u));
       const volatile uint8_t* tier = d.tier_of + base + routed[t];
-      if (*tier == 2) atomicOr(&file, 1ull << t);
+      if (*tier == 2) atomicOr(&file[t >> 6], 1ull << (t & 63u));
     }
   }
   __syncthreads();
   if (t == 0) {
-    d.file_misses[g] = uint32_t(__popcll(file));
-    d.total_misses[g] = uint32_t(__popcll(unique));
+    d.file_misses[g] = uint32_t(__popcll(file[0]) + __popcll(file[1]) + __popcll(file[2]) + __popcll(file[3]));
+    d.total_misses[g] = uint32_t(__popcll(unique[0]) + __popcll(unique[1]) + __popcll(unique[2]) + __popcll(unique[3]));
     if (bad) set_error(d, kDgBadId, g);
     DgRecord& r = d.rec[g];
     r.n_ids = n;
     r.n_pred_promised = n_pred;
-    r.mask_lo = uint32_t(mask);
-    r.mask_hi = uint32_t(mask >> 32);
+    for (uint32_t w = 0; w < 4; ++w) r.mask.w[w] = mask[w];
     r.seq = seq;
-    d.any_miss[g] = mask != 0ull ? 1u : 0u;
+    d.any_miss[g] = (mask[0] | mask[1] | mask[2] | mask[3]) != 0ull ? 1u : 0u;
     if (d.gts) {
       volatile unsigned long long* s = d.gts + 4u * g;
       s[1] = 0ull;
@@ -124,7 +123,7 @@ __global__ __launch_bounds__(64) void export_kernel(Dev d, uint32_t g, const int
   }
 }
 
-__global__ __launch_bounds__(64) void predict_kernel(Dev d, uint32_t g, const int32_t* ids, uint32_t n) {
+__global__ __launch_bounds__(256) void predict_kernel(Dev d, uint32_t g, const int32_t* ids, uint32_t n) {
   const uint32_t t = threadIdx.x;
   if (t < n) d.prec[g].pred[t] = uint32_t(ids[t]);
   __syncthreads();
@@ -174,12 +173,12 @@ __global__ void end_kernel(Dev d) {
 
 // Layer tokens: as export_kernel, into part `part`'s record (no prediction, no diag stamps). The service serves the
 // parts in order; a part's record is never rewritten inside its token.
-__global__ __launch_bounds__(64) void export_part_kernel(Dev d, uint32_t g, uint32_t part, const int32_t* ids, uint32_t n) {
-  __shared__ unsigned long long mask;
+__global__ __launch_bounds__(256) void export_part_kernel(Dev d, uint32_t g, uint32_t part, const int32_t* ids, uint32_t n) {
+  __shared__ unsigned long long mask[4];
   __shared__ uint32_t bad;
   const uint32_t t = threadIdx.x;
   if (t == 0) {
-    mask = 0ull;
+    for (uint32_t w = 0; w < 4; ++w) mask[w] = 0ull;
     bad = 0u;
   }
   __syncthreads();
@@ -191,7 +190,7 @@ __global__ __launch_bounds__(64) void export_part_kernel(Dev d, uint32_t g, uint
     if (id >= units)
       atomicExch(&bad, 1u);
     else if (ld_acquire_sys(d.slot_of + base + id) < 0)
-      atomicOr(&mask, 1ull << t);
+      atomicOr(&mask[t >> 6], 1ull << (t & 63u));
   }
   __syncthreads();
   if (t == 0) {
@@ -199,12 +198,11 @@ __global__ __launch_bounds__(64) void export_part_kernel(Dev d, uint32_t g, uint
     DgRecord& r = d.lm_rec[part];
     r.n_ids = n;
     r.n_pred_promised = 0;
-    r.mask_lo = uint32_t(mask);
-    r.mask_hi = uint32_t(mask >> 32);
+    for (uint32_t w = 0; w < 4; ++w) r.mask.w[w] = mask[w];
     r.seq = seq;
     r.pad[0] = g;
     r.pad[1] = part;
-    d.lm_any_miss[part] = mask != 0ull ? 1u : 0u;
+    d.lm_any_miss[part] = (mask[0] | mask[1] | mask[2] | mask[3]) != 0ull ? 1u : 0u;
     __threadfence_system();
     *reinterpret_cast<volatile uint32_t*>(d.lm_flag + part) = seq;
   }
@@ -279,10 +277,10 @@ int launch_begin(const Dev& d, void* s) {
   return TS_DG_LAUNCH(begin_kernel, 1, s, d);
 }
 int launch_export(const Dev& d, uint32_t g, const int32_t* ids, uint32_t n, uint32_t n_pred, void* s) {
-  return TS_DG_LAUNCH(export_kernel, 64, s, d, g, ids, n, n_pred);
+  return TS_DG_LAUNCH(export_kernel, 256, s, d, g, ids, n, n_pred);
 }
 int launch_predict(const Dev& d, uint32_t g, const int32_t* ids, uint32_t n, void* s) {
-  return TS_DG_LAUNCH(predict_kernel, 64, s, d, g, ids, n);
+  return TS_DG_LAUNCH(predict_kernel, 256, s, d, g, ids, n);
 }
 int launch_wait(const Dev& d, uint32_t g, void* s) {
   return TS_DG_LAUNCH(wait_kernel, 1, s, d, g);
@@ -291,7 +289,7 @@ int launch_end(const Dev& d, void* s) {
   return TS_DG_LAUNCH(end_kernel, 1, s, d);
 }
 int launch_export_part(const Dev& d, uint32_t g, uint32_t part, const int32_t* ids, uint32_t n, void* s) {
-  return TS_DG_LAUNCH(export_part_kernel, 64, s, d, g, part, ids, n);
+  return TS_DG_LAUNCH(export_part_kernel, 256, s, d, g, part, ids, n);
 }
 int launch_wait_part(const Dev& d, uint32_t part, void* s) {
   return TS_DG_LAUNCH(wait_part_kernel, 1, s, d, part);

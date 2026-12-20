@@ -7,14 +7,30 @@
 
 namespace ts {
 
-constexpr uint32_t kDgMaxIds = 64;  // ids per gated layer per token (SS_DG_MAX_IDS)
+constexpr uint32_t kDgMaxIds = 256;  // ids per gated layer per token (SS_DG_MAX_IDS)
 // Layer tokens (ss_dg_begin_layer): exports ("parts") of ONE gated layer per token (SS_DG_MAX_LAYER_PARTS).
 constexpr uint32_t kDgMaxParts = 32;
 
+// 256-bit export miss mask (4 x 64-bit words), shared by device kernels and host service.
+#if defined(__CUDACC__) || defined(__HIPCC__)
+#define TS_DG_HD __host__ __device__
+#else
+#define TS_DG_HD
+#endif
+
+struct DgMask {
+  uint64_t w[4] = {};
+  TS_DG_HD bool test(uint32_t i) const { return (w[i >> 6] >> (i & 63u)) & 1ull; }
+  TS_DG_HD void set(uint32_t i) { w[i >> 6] |= 1ull << (i & 63u); }
+  TS_DG_HD bool any() const { return (w[0] | w[1] | w[2] | w[3]) != 0ull; }
+  TS_DG_HD explicit operator bool() const { return any(); }
+  TS_DG_HD static DgMask from_u64(uint64_t lo) { return DgMask{{lo, 0, 0, 0}}; }
+};
+
 // One gated layer's export: written by the export kernel before flag[g], read by the service after it.
 struct DgRecord {
-  uint32_t n_ids, n_pred_promised, mask_lo, mask_hi;
-  uint32_t seq, pad[3];
+  uint32_t n_ids, n_pred_promised, seq, pad[3];
+  DgMask mask;
   uint32_t ids[kDgMaxIds];
 };
 // The prediction for gated layer g + 1, exported at layer g: written by the predict kernel before pflag[g].
@@ -22,18 +38,12 @@ struct DgPredRecord {
   uint32_t n_pred, pad[3];
   uint32_t pred[kDgMaxIds];
 };
-static_assert(sizeof(DgRecord) == 288 && sizeof(DgPredRecord) == 272, "the device layout");
+static_assert(sizeof(DgRecord) == 1080 && sizeof(DgPredRecord) == 1040, "the device layout");
 
 // Device error codes (err_code; err_aux = the gated layer).
 // kDgDesync: a step the host did not open (its begin kernel's seq != host_seq; err_aux = that seq); kDgAbsent: a
 // slot lookup met an entry < 0 without abort (design rev 3.4 §11.1, §11.3).
 enum DgErrCode : uint32_t { kDgOk = 0, kDgTimeout = 1, kDgBadId = 2, kDgHostAbort = 3, kDgDesync = 4, kDgAbsent = 5 };
-
-#if defined(__CUDACC__) || defined(__HIPCC__)
-#define TS_DG_HD __host__ __device__
-#else
-#define TS_DG_HD
-#endif
 
 // A layer token's end (end_layer_kernel; the CPU tests' device model runs the same function): a layer token exports
 // through its part words only, so no gated layer's export flag may hold the token's seq yet. One that does was fully

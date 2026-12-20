@@ -62,7 +62,14 @@ class FileSource final : public SourceFile {
   // read one at a time. The same bytes either way; File's handle when the overlapped one cannot be opened in the same
   // mode, or with STRIX_FILE_SYNC_READS.
   uint64_t pread(void* dst, uint64_t n, uint64_t off) const override {
-    if (const RawFile* raw = sync_ ? nullptr : overlapped()) return raw->read(dst, n, off);
+    if (const RawFile* raw = sync_ ? nullptr : overlapped()) {
+#if defined(_WIN32)
+      constexpr uint64_t kSplitPart = 1u << 20;
+      if (n > kSplitPart && ((uintptr_t(dst) | n | off) & 4095) == 0)
+        return raw->read_split(dst, n, off, kSplitPart, {});
+#endif
+      return raw->read(dst, n, off);
+    }
     return file_.pread(dst, n, off);
   }
   uint64_t size() const override { return file_.size(); }

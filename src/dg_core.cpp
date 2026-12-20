@@ -72,7 +72,7 @@ DgCore::DgCore(const DgConfig& cfg, DgTransport* t) : c_(cfg), t_(t) {
     require(c_.w_trans <= 1000 && c_.w_freq <= 1000 && c_.w_rec <= 1000 &&
                 c_.w_trans + c_.w_freq + c_.w_rec == 1000,
             SS_E_INVALID, "device-gated: score weights must each be 0..1000 and sum to 1000");
-    require(c_.max_ids >= 1 && c_.max_ids <= 64, SS_E_INVALID, "device-gated: score unions need max ids 1..64");
+    require(c_.max_ids >= 1 && c_.max_ids <= kDgMaxIds, SS_E_INVALID, "device-gated: score unions need max ids 1..256");
     (void)dg_score_cells(c_.n_units);  // checked: units <= 65536 per layer, the cell count fits
     sc_.resize(gated());
     for (uint32_t g = 0; g < gated(); ++g) {
@@ -961,7 +961,7 @@ uint32_t DgCore::frequency(uint32_t k) const {
 // Reserve the final pinned destination before submitting I/O. Prefer redundant
 // backing over a unique warm home. Compare against the least frequent host,
 // breaking ties in LRU order. A failed read returns the block via undo_pending.
-int32_t DgCore::promote_block(uint32_t prior) {
+int32_t DgCore::promote_block(uint32_t prior, bool first_touch) {
   const uint32_t score = prior ? prior + demand_weight : 0;
   if (free_blocks_.empty() && !cold_.empty() && !backed_) {
     // Indexed at the decode transition. hunlink removes every promoted/dropped
@@ -981,9 +981,16 @@ int32_t DgCore::promote_block(uint32_t prior) {
   }
   if (free_blocks_.empty()) {
     // Only a unique RAM home needs protection from a one-shot scan.
-    if (!score || !c_.home_blocks) return -1;
+    if (!c_.home_blocks) return -1;
     const uint32_t victim = coldest_host();
-    if (victim == kNone || 4ull * score <= 5ull * frequency(victim)) return -1;
+    if (victim == kNone) return -1;
+    if (!score) {
+      if (!first_touch) return -1;
+      const auto& vx = e_[victim];
+      if (vx.hits > 1 || !vx.demand_epoch || epoch_ - vx.demand_epoch <= 1024) return -1;
+    } else if (4ull * score <= 5ull * frequency(victim)) {
+      return -1;
+    }
     drop_host(victim, true);
   }
   const int32_t b = free_blocks_.back();
@@ -1746,7 +1753,7 @@ bool DgCore::fetch_impl(uint32_t g, uint32_t unit, bool prefetch, bool budgeted,
       }
       const bool warm = !guard || (x.demand_epoch && epoch_ - x.demand_epoch < 512);
       if (filter) {
-        stage = promote_block(repeat ? prior : 0);
+        stage = promote_block(repeat ? prior : 0, !repeat && !prefetch);
       } else {
         stage = bank && warm ? keep_block() : -1;  // dg_bank_keep: into its RAM home (no staging buffer), else staged
         if (stage < 0 && !prefetch) stage = warm_block();
@@ -1939,7 +1946,7 @@ void DgCore::use(uint32_t g, uint32_t unit, bool was_miss) {
 // Drain points: the start (a public entry point: the demand reads), cover() of a prefetch (the demand reads and that
 // key's), the end (drain_layer: its misses' reads and the reads of the prefetched units it routes, before its ready;
 // the other prefetch reads stay in flight).
-void DgCore::serve_demand(uint32_t g, const uint32_t* ids, uint32_t n, uint64_t mask,
+void DgCore::serve_demand(uint32_t g, const uint32_t* ids, uint32_t n, const DgMask& mask,
                           const std::function<void()>& on_reads) {
   enter();
   const uint32_t nu = units(g);
@@ -1957,7 +1964,7 @@ void DgCore::serve_demand(uint32_t g, const uint32_t* ids, uint32_t n, uint64_t 
   struct Observation {
     uint32_t before, after, flags;
     int32_t slot, block;
-  } observations[64];
+  } observations[kDgMaxIds];
   if (capture_) for (uint32_t i = 0; i < n; ++i) {
     const uint32_t k = key(g, ids[i]);
     observations[i] = {uint32_t(home(k)), uint32_t(home(k)), 0, slot_of(k), block_of(k)};
@@ -1965,7 +1972,7 @@ void DgCore::serve_demand(uint32_t g, const uint32_t* ids, uint32_t n, uint64_t 
   if (diag_ && mask) t_->diag_mark(g, 0);
   bool first_marked = false;
   uint32_t first_read = kNone;  // dg_diag: the first fetched key while its read is in flight
-  Publication burst[64];
+  Publication burst[kDgMaxIds];
   size_t count = 0;
   auto miss = [&](uint32_t id, bool batch = false) {
     if (batch) {
@@ -1987,7 +1994,7 @@ void DgCore::serve_demand(uint32_t g, const uint32_t* ids, uint32_t n, uint64_t 
   // fence can block the service thread. No cursor or destination changes.
   if (!landing_.empty() || !pending_.empty()) {
     for (uint32_t i = n; i-- > 0;) {
-      if (!(mask >> i & 1u)) continue;
+      if (!mask.test(i)) continue;
       const auto k = key(g, ids[i]);
       const auto& x = e_[k];
       if (x.home == Home::Landing) t_->promote_read(landing_[x.landing_index].handle);
@@ -1998,18 +2005,18 @@ void DgCore::serve_demand(uint32_t g, const uint32_t* ids, uint32_t n, uint64_t 
   poll_landings();  // (a completed landing read is landed: only a read still running is late)
   // Freeze the RAM set before allocating file destinations. This also keeps
   // a cold RAM hit in this export from being reclaimed for an earlier miss.
-  uint32_t order[64], used = 0;
-  uint64_t ram = 0;
+  uint32_t order[kDgMaxIds], used = 0;
+  DgMask ram{};
   if (hotpin() && !diag_ && mut_ != kEntryBeforeCopy) {
     for (uint32_t i = 0; i < n; ++i) {
-      if (!(mask >> i & 1u) || home(key(g, ids[i])) != Home::Host) continue;
-      ram |= uint64_t(1) << i;
+      if (!mask.test(i) || home(key(g, ids[i])) != Home::Host) continue;
+      ram.set(i);
       order[used++] = i;
     }
   }
   const auto ram_end = used;
   for (uint32_t i = 0; i < n; ++i)
-    if ((mask & ~ram) >> i & 1u) order[used++] = i;
+    if (mask.test(i) && !ram.test(i)) order[used++] = i;
   for (uint32_t pos = 0; pos < used; ++pos) {
     const auto i = order[pos];
     uint64_t cap_fetch = 0, cap_res = 0, cap_bank = 0;
@@ -2072,7 +2079,7 @@ void DgCore::serve_demand(uint32_t g, const uint32_t* ids, uint32_t n, uint64_t 
       e->kind = 2; e->seq = seq_; e->layer = g; e->n_ids = 1; e->ids[0] = ids[i];
       e->home_before = observations[i].before; e->home_after = observations[i].after;
       e->slot = observations[i].slot; e->block = observations[i].block;
-      for (uint32_t j = i; j < n; ++j) if (ids[j] == ids[i] && (mask >> j & 1u)) {
+      for (uint32_t j = i; j < n; ++j) if (ids[j] == ids[i] && mask.test(j)) {
         const auto& o = observations[j];
         if (!e->valid) { e->home_before = o.before; e->valid = 1; }
         e->flags |= 1u | o.flags;
@@ -2123,7 +2130,7 @@ void DgCore::shadow_demand(uint32_t g, const uint32_t* ids, uint32_t n) {
   s.clear();
 }
 
-void DgCore::serve_use(uint32_t g, const uint32_t* ids, uint32_t n, uint64_t mask) {
+void DgCore::serve_use(uint32_t g, const uint32_t* ids, uint32_t n, const DgMask& mask) {
   enter();
   const bool have_pred = pred_layer_ == g;
   uniq_.assign(ids, ids + n);
@@ -2148,7 +2155,7 @@ void DgCore::serve_use(uint32_t g, const uint32_t* ids, uint32_t n, uint64_t mas
   for (uint32_t id : uniq_) {
     bool miss = false;
     for (uint32_t i = 0; i < n; ++i)
-      if (ids[i] == id && (mask >> i & 1u)) miss = true;
+      if (ids[i] == id && mask.test(i)) miss = true;
     use(g, id, miss);
     if (have_pred && std::find(pred_.begin(), pred_.end(), id) != pred_.end()) ++st_.predicted_true;
   }

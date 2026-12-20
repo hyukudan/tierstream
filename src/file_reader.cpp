@@ -27,7 +27,7 @@
 namespace ts {
 namespace {
 struct DriveRing {
-  static constexpr unsigned depth = 32;
+  static constexpr unsigned depth = 128;
   static constexpr unsigned chunk = 256u << 10;
   io_uring ring{};
   bool ready = init(&ring);

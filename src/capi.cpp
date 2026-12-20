@@ -1160,7 +1160,7 @@ ss_status ss_dg_winpf_set(ss_ctx* c, const ss_dg_winpf_params* p) {
     const ss_dg_winpf_params v = versioned(p, winpf_defaults, "ss_dg_winpf_set");
     need(v.enable <= 1 && v.revert_unused <= 1, "ss_dg_winpf_set: flags must be 0 or 1");
     need(!v.enable || (v.top_k >= 1 && v.top_k <= uint32_t(SS_DG_MAX_IDS)),
-         "ss_dg_winpf_set: top_k (ids per row of an export) must be 1..64 when enabled");
+         "ss_dg_winpf_set: top_k (ids per row of an export) must be 1..256 when enabled");
     need(v.prior_pmin >= 0 && v.prior_pmin <= 1 && v.l1_pmin >= 0 && v.l1_pmin <= 1 && v.l1_min_votes >= 0 &&
              v.l1_min_votes <= 64 && v.prior_cap <= 64 && v.l1_cap <= 64 && v.prior_layers <= 4096 &&
              v.copy_gbps > 0 && v.copy_gbps <= 1000 && v.prior_window_us <= 1000000,
