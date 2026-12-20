@@ -223,7 +223,7 @@ DgLayout dg_layout(const Desc& d, const Plan& p, const ss_options& o) {
   if (!o.fill_residents) refuse(SS_E_INVALID, "needs fill_residents = 1 (a resident's slot is its only copy)");
   if (o.readahead_units) refuse(SS_E_INVALID, "readahead_units must be 0 (no gated unit is read from its file)");
   if (o.spec_persistent) refuse(SS_E_INVALID, "spec_persistent is refused (prediction is the service's)");
-  if (o.dg_max_ids < 1 || o.dg_max_ids > kDgMaxIds) refuse(SS_E_INVALID, "dg_max_ids must be 1..64 (rows x top_k)");
+  if (o.dg_max_ids < 1 || o.dg_max_ids > kDgMaxIds) refuse(SS_E_INVALID, "dg_max_ids must be 1..256 (rows x top_k)");
   if (o.dg_wait_timeout_ms < 1) refuse(SS_E_INVALID, "dg_wait_timeout_ms must be >= 1");
   if (o.dg_wb_defer > 1) refuse(SS_E_INVALID, "dg_wb_defer must be 0 or 1");
   if (o.dg_wb_stream > 1) refuse(SS_E_INVALID, "dg_wb_stream must be 0 or 1");
@@ -484,7 +484,7 @@ DgLayout dg_layout(const Desc& d, const Plan& p, const ss_options& o) {
       return uint32_t(n);
     };
     x.load_readers = option("DG_LOAD_READERS", 8, 32);
-    x.load_buffers = option("DG_LOAD_BUFFERS", 4, 16);
+    x.load_buffers = option("DG_LOAD_BUFFERS", 16, 32);
     const uint64_t target = uint64_t(option("DG_LOAD_BUFFER_MIB", 64, 256)) << 20;
     const uint64_t available = b.host_pinned_bytes - p.pinned - host_extra;
     dg_fit_load_ring(x, available, target);

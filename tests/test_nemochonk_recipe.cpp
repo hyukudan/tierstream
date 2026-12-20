@@ -42,7 +42,7 @@ int main() {
   CHECK(b.tier_mode == TS_TIER_MODE_EXCLUSIVE && b.host_spare_units == 80);
   CHECK(o.backend == TS_BACKEND_CUDA && o.dg_max_ids == 60 && b.ring_slots == 121);
   ts_plan_free(p);
-  CHECK(nc::plan_strix(d, 96 * GiB, hot, b, o, &p, 7) == TS_E_INVALID);
+  CHECK(nc::plan_strix(d, 96 * GiB, hot, b, o, &p, 26) == TS_E_INVALID);
   CHECK_OK(nc::plan_strix(d, 96 * GiB, hot, b, o, &p));
   if (!p) return 1;
   ts_plan_get_totals(p, &t);

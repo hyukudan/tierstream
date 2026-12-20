@@ -637,7 +637,7 @@ SS_API ss_status ss_stats_snapshot_json(const ss_ctx* c, char** out_json, size_t
  * ss_acquire*, ss_group_wait, ss_release) are refused. Keep the context alive while a gated graph runs.
  * ------------------------------------------------------------------------------------------------------------- */
 #define SS_DG_MAX_PARTS 4
-#define SS_DG_MAX_IDS 64
+#define SS_DG_MAX_IDS 256
 #define SS_DG_PROTOCOL 1
 typedef struct ss_dg_part {
   void* base;       /* device array of this part, `slots` entries */

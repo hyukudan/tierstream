@@ -170,7 +170,7 @@ class Pool : public std::enable_shared_from_this<Pool> {
   bool ready(const Lane& lane) const {
     if (lane.jobs.empty()) return false;
     if (&lane == &bg_) return demand_.idle() && hint_.idle();
-    if (&lane == &hint_) return demand_.idle() || (!slow_ && demand_.jobs.empty());
+    if (&lane == &hint_) return demand_.idle() || (!slow_ && demand_.jobs.empty()) || lane.active < 2;
     return true;
   }
   void sample(Clock::duration d) {
@@ -545,9 +545,13 @@ struct MFile::Impl {
       size_t loc = (allow_stripe || prefer_stripe.load()) && !chunk_loc.empty() && states[c].load() &&
                            locs[chunk_loc[size_t(c)]]->enabled.load()
                        ? chunk_loc[size_t(c)] : 0;
-      if (!grid.expert_bytes && loc && share && !prefer_stripe.load()) {
+      static const bool expert_share = [] {
+        const char* v = std::getenv("STRIX_TS_EXPERT_SHARE");
+        return v && (v[0] == '1' || v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y');
+      }();
+      if ((!grid.expert_bytes || expert_share) && loc && share && !prefer_stripe.load()) {
         double s0 = (*share)[0], s1 = (*share)[loc];
-        if (s1 <= 0 || (s0 > 0 && double(given[0] + bytes) / s0 <= double(given[loc] + bytes) / s1)) loc = 0;
+        if (s1 <= 0 || (s0 > 0 && double(given[0] + bytes) / s0 < double(given[loc] + bytes) / s1)) loc = 0;
       }
       given[loc] += bytes;
       uint64_t phys = loc ? uint64_t(chunk_slot[size_t(c)]) * chunk + (at - grid.offset(c)) : at;

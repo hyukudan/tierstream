@@ -205,8 +205,7 @@ struct Rig {
     }
     r.n_ids = uint32_t(ids.size());
     r.n_pred_promised = n_pred;
-    r.mask_lo = uint32_t(mask);
-    r.mask_hi = uint32_t(mask >> 32);
+    r.mask = ts::DgMask::from_u64(mask);
     r.seq = as_seq;
     ts::dg_store_release(&flag[g], as_seq);
     return mask;
@@ -221,8 +220,7 @@ struct Rig {
     }
     r.n_ids = uint32_t(ids.size());
     r.n_pred_promised = 0;
-    r.mask_lo = uint32_t(mask);
-    r.mask_hi = uint32_t(mask >> 32);
+    r.mask = ts::DgMask::from_u64(mask);
     r.seq = as_seq;
     r.pad[0] = g;
     r.pad[1] = k;
@@ -1181,8 +1179,7 @@ struct CtxRig {
       }
       r.n_ids = uint32_t(ids.size());
       r.n_pred_promised = 0;
-      r.mask_lo = uint32_t(mask);
-      r.mask_hi = uint32_t(mask >> 32);
+      r.mask = ts::DgMask::from_u64(mask);
       r.seq = seq;
       ts::dg_store_release(&flag[g], seq);
       if (mask) {
@@ -1223,8 +1220,7 @@ struct CtxRig {
       }
       r.n_ids = n;
       r.n_pred_promised = 0;
-      r.mask_lo = uint32_t(mask);
-      r.mask_hi = uint32_t(mask >> 32);
+      r.mask = ts::DgMask::from_u64(mask);
       r.seq = seq;
       r.pad[0] = g;
       r.pad[1] = k;

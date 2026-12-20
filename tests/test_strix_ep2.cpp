@@ -88,7 +88,7 @@ int main() {
     ts_plan_free(p);
   }
   CHECK(plan(d, 2, 1, 112 * GiB, hot, r, &p) == TS_E_INVALID);
-  CHECK(plan(d, 0, 11, 112 * GiB, hot, r, &p) == TS_E_INVALID);
+  CHECK(plan(d, 0, 43, 112 * GiB, hot, r, &p) == TS_E_INVALID);
   CHECK(plan(d, 0, 1, GiB, hot, r, &p) == TS_E_CAPACITY);
   ts_desc_free(d);
   return sstest::failures();

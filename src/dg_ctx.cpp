@@ -1173,7 +1173,7 @@ class DeviceDgCtx final : public DgCtx {
     check_g(g, "ss_dg_enqueue_export");
     require(n >= 1 && uint32_t(n) <= x_.B, SS_E_INVALID,
             "ss_dg_enqueue_export: n must be 1..dg_max_ids (" + std::to_string(x_.B) + ")");
-    require(n_pred >= 0 && n_pred <= int(kDgMaxIds), SS_E_INVALID, "ss_dg_enqueue_export: n_pred must be 0..64");
+    require(n_pred >= 0 && n_pred <= int(kDgMaxIds), SS_E_INVALID, "ss_dg_enqueue_export: n_pred must be 0..256");
     require(n_pred == 0 || uint32_t(g) + 1 < x_.gated.size(), SS_E_INVALID,
             "ss_dg_enqueue_export: the last gated layer cannot promise a prediction");
     ck_launch(dgk::launch_export(dev_, uint32_t(g), ids, uint32_t(n), uint32_t(n_pred), s), "export kernel");
@@ -1182,7 +1182,7 @@ class DeviceDgCtx final : public DgCtx {
     require(s && ids, SS_E_INVALID, "ss_dg_enqueue_predict: null argument");
     check_g(g, "ss_dg_enqueue_predict");
     require(uint32_t(g) + 1 < x_.gated.size(), SS_E_INVALID, "ss_dg_enqueue_predict: the last gated layer has no next");
-    require(n >= 1 && n <= int(kDgMaxIds), SS_E_INVALID, "ss_dg_enqueue_predict: n must be 1..64");
+    require(n >= 1 && n <= int(kDgMaxIds), SS_E_INVALID, "ss_dg_enqueue_predict: n must be 1..256");
     ck_launch(dgk::launch_predict(dev_, uint32_t(g), ids, uint32_t(n), s), "predict kernel");
   }
   void enqueue_wait(int g, void* s) override {

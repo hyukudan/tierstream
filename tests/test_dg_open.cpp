@@ -113,8 +113,8 @@ TEST(dg_open_refusals) {
   expect(try_open(m, [](B&, O& o, T&) { o.fill_residents = 0; }), SS_E_INVALID, "fill_residents = 1");
   expect(try_open(m, [](B&, O& o, T&) { o.readahead_units = 2; }), SS_E_INVALID, "readahead_units must be 0");
   expect(try_open(m, [](B&, O& o, T&) { o.spec_persistent = 1; }), SS_E_INVALID, "spec_persistent");
-  expect(try_open(m, [](B&, O& o, T&) { o.dg_max_ids = 0; }), SS_E_INVALID, "dg_max_ids must be 1..64");
-  expect(try_open(m, [](B&, O& o, T&) { o.dg_max_ids = 65; }), SS_E_INVALID, "dg_max_ids must be 1..64");
+  expect(try_open(m, [](B&, O& o, T&) { o.dg_max_ids = 0; }), SS_E_INVALID, "dg_max_ids must be 1..256");
+  expect(try_open(m, [](B&, O& o, T&) { o.dg_max_ids = 257; }), SS_E_INVALID, "dg_max_ids must be 1..256");
   expect(try_open(m, [](B&, O& o, T&) { o.dg_wait_timeout_ms = 0; }), SS_E_INVALID, "dg_wait_timeout_ms");
   // a unit on disk: not covered by slots + blocks
   expect(try_open(m, [](B&, O&, T& t) { t[100] = SS_TIER_DISK; }), SS_E_CAPACITY, "is not resident or pinned");
@@ -714,7 +714,7 @@ TEST(dg_ds41_rtx6000_profile) {
     CHECK_EQ(k.b.host_pinned_bytes, 12 * GiB);
     ss_plan_free(k.p);
     k.p = nullptr;
-    CHECK(ds41::plan(k.d, 90 * GiB, 128 * GiB, hot, k.b, k.o, &k.p, 11) == SS_E_INVALID);
+    CHECK(ds41::plan(k.d, 90 * GiB, 128 * GiB, hot, k.b, k.o, &k.p, 43) == SS_E_INVALID);
     CHECK_OK(ds41::plan(k.d, 90 * GiB, 128 * GiB, hot, k.b, k.o, &k.p, 6));
     CHECK_EQ(k.b.host_pinned_bytes, 110 * GiB);
     CHECK_EQ(k.o.dg_disk_queue, SS_DG_DISK_QUEUE_AUTO);

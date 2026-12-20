@@ -14,6 +14,7 @@
 #include <cstdint>
 
 #include "tierstream/ts.h"
+#include "dg_proto.hpp"
 #include "dg_score.hpp"
 #include "strix_stream/ss_capture.h"
 #include <deque>
@@ -503,12 +504,20 @@ class DgCore {
   // order (cover a unit on the device or coming, else fetch it), then ready if any; serve_use = recency and stats over
   // the unique ids. serve = both. An id outside the layer throws SS_E_INVALID before any key is computed (the export
   // kernel already aborted the token for it).
-  void serve_demand(uint32_t g, const uint32_t* ids, uint32_t n, uint64_t mask,
+  void serve_demand(uint32_t g, const uint32_t* ids, uint32_t n, const DgMask& mask,
                     const std::function<void()>& on_reads = {});
-  void serve_use(uint32_t g, const uint32_t* ids, uint32_t n, uint64_t mask);
+  void serve_demand(uint32_t g, const uint32_t* ids, uint32_t n, uint64_t mask,
+                    const std::function<void()>& on_reads = {}) {
+    serve_demand(g, ids, n, DgMask::from_u64(mask), on_reads);
+  }
+  void serve_use(uint32_t g, const uint32_t* ids, uint32_t n, const DgMask& mask);
+  void serve_use(uint32_t g, const uint32_t* ids, uint32_t n, uint64_t mask) {
+    serve_use(g, ids, n, DgMask::from_u64(mask));
+  }
   void serve(uint32_t g, const uint32_t* ids, uint32_t n, uint64_t mask) {
-    serve_demand(g, ids, n, mask);
-    serve_use(g, ids, n, mask);
+    const DgMask m = DgMask::from_u64(mask);
+    serve_demand(g, ids, n, m);
+    serve_use(g, ids, n, m);
   }
   // The prediction exported at layer g for layer g + 1: deduplicated, in order, under the prefetch budgets. With
   // winpf on and a window hint for this token: n_export = layer g's exported ids (rows = n_export / top_k, both n's
@@ -782,8 +791,9 @@ class DgCore {
   bool hotpin() const { return c_.hotpin && c_.disk_tier && c_.scored && !(spec_mode_ ? original_no_admit_ : c_.no_admit); }
   uint32_t frequency(uint32_t k) const;
   uint32_t decayed(const Entry& x, uint32_t heat, uint32_t half_life) const;
-  int32_t promote_block(uint32_t prior);
+  int32_t promote_block(uint32_t prior, bool first_touch = false);
   static constexpr uint32_t demand_weight = 10000;
+  static constexpr uint32_t kFirstTouchHostFloor = demand_weight / 4;
   void touch(uint32_t k);
   std::vector<uint32_t> touched_;
   void erase_landing(size_t i);
