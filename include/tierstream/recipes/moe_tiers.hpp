@@ -277,8 +277,11 @@ inline ts_status plan_uma(const ts_desc* d, uint64_t free_uma, const std::vector
     if (inside > reserve) return TS_E_CAPACITY;
     b.margin_gib = double(reserve - inside) / GiB;
   } else {
+    const auto align = std::max<uint64_t>(in.dg_source_align, 4096);
+    const auto cover = ((stride + 2 * align + align - 1) / align) * align;
+    const auto bounce = std::max<uint64_t>(4 * align, std::min<uint64_t>(uint64_t(16) << 20, cover));
     const auto buffers = (1 + landings) * stride +
-        (1 + in.dg_disk_queue + landings) * 4 * in.dg_source_align + (GiB >> 10);
+        (1 + in.dg_disk_queue + landings) * bounce + (GiB >> 10);
     if (b.device_bytes - reserve <= buffers) return TS_E_CAPACITY;
     reserve += buffers;
   }
