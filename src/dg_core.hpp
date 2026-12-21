@@ -577,7 +577,8 @@ class DgCore {
   struct ResidentResult {
     uint32_t copied = 0, evicted = 0;
   };
-  ResidentResult make_resident(uint32_t g, const std::vector<uint32_t>& units, const std::vector<uint32_t>& other_kept);
+  ResidentResult make_resident(uint32_t g, const std::vector<uint32_t>& units, const std::vector<uint32_t>& other_kept,
+                               const std::vector<uint32_t>* weights = nullptr);
   const std::vector<uint32_t>& resident_victims() const { return res_victims_; }  // test hook: the last call's victims
   // ---- placement rounds (ss_dg_round, docs/design.md §3.10), the engine thread between tokens ----
   // The decayed counts first (s = decay x s + the unit's exports since the last round, counted by serve_use from the
@@ -621,6 +622,10 @@ class DgCore {
   // written at shutdown seeds the next open's placement).
   std::vector<uint32_t> residency() const;
   std::vector<uint32_t> seed_order() const;
+  std::vector<uint32_t> seed_order_with_counts(std::vector<uint64_t>* counts_out) const;
+  void set_epoch_scale(uint32_t scale);
+  uint32_t epoch_scale() const { return epoch_scale_; }
+  uint32_t frequency_interval() const { return frequency_interval_; }
   bool wb_defer() const { return c_.wb_defer; }
   // Between tokens: dg_clean_evict at runtime (from the next victim on; reset_open restores the open's setting).
   void set_clean_evict(bool on);
@@ -794,6 +799,7 @@ class DgCore {
   uint32_t decayed(const Entry& x, uint32_t heat, uint32_t half_life) const;
   int32_t promote_block(uint32_t prior, bool first_touch = false);
   static constexpr uint32_t demand_weight = 10000;
+  static constexpr uint32_t kMaxPromptWeight = 65535;
   static constexpr uint32_t kFirstTouchHostFloor = demand_weight / 4;
   void touch(uint32_t k);
   std::vector<uint32_t> touched_;
@@ -801,6 +807,7 @@ class DgCore {
   uint32_t device_floor_ = kNone;
   uint32_t current_layer_ = 0;
   uint32_t frequency_interval_ = 128;
+  uint32_t epoch_scale_ = 0;
   int32_t warm_block();
   int32_t keep_block();  // dg_bank_keep: a bank file miss's block (-1: a staging buffer)
   void write_entry(DgTransport::Stream s, uint32_t k, int32_t v);
@@ -913,7 +920,8 @@ class DgCore {
   double open_rate_gbps_ = 30;
   bool open_rate_set_ = false, reset_failed_ = false;
   void discard_candidates();
-  ResidentResult place_units(uint32_t, const std::vector<uint32_t>&, const std::vector<uint32_t>&);
+  ResidentResult place_units(uint32_t, const std::vector<uint32_t>&, const std::vector<uint32_t>&,
+                             const std::vector<uint32_t>* weights = nullptr);
   bool spec_mode_ = false, original_no_admit_ = false, spec_in_place_ = false;
   uint32_t pending_candidates_ = 0;
   uint32_t last_rows_ = 1;

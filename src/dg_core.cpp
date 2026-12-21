@@ -1081,9 +1081,17 @@ int32_t DgCore::warm_block() {
   return b;
 }
 
-std::vector<uint32_t> DgCore::seed_order() const {
+std::vector<uint32_t> DgCore::seed_order() const { return seed_order_with_counts(nullptr); }
+
+std::vector<uint32_t> DgCore::seed_order_with_counts(std::vector<uint64_t>* counts_out) const {
   auto out = residency();
-  if (!c_.disk_tier) return out;
+  if (!c_.disk_tier) {
+    if (counts_out) {
+      counts_out->resize(out.size());
+      for (size_t i = 0; i < out.size(); ++i) (*counts_out)[i] = c_.scored ? effective_freq(out[i]) : e_[out[i]].hits;
+    }
+    return out;
+  }
   for (uint32_t k = hhead_; k != kNone; k = e_[k].hnext) out.push_back(k);
   for (uint32_t k = 0; k < keys_; ++k)
     if (e_[k].home == Home::File || e_[k].home == Home::Landed)
@@ -1091,11 +1099,21 @@ std::vector<uint32_t> DgCore::seed_order() const {
   // Preserve device and host LRU order for ties. Untouched file keys only
   // fill gaps left by duplicate backing when demand history is short.
   std::stable_sort(out.begin(), out.end(), [this](uint32_t a, uint32_t b) {
-    if (c_.scored && frequency(a) != frequency(b)) return frequency(a) > frequency(b);
+    if (c_.scored && effective_freq(a) != effective_freq(b)) return effective_freq(a) > effective_freq(b);
     return e_[a].demand_epoch > e_[b].demand_epoch;
   });
   out.resize(std::min<size_t>(out.size(), size_t(c_.persistent_slots - c_.spare_target) + c_.home_blocks));
+  if (counts_out) {
+    counts_out->resize(out.size());
+    for (size_t i = 0; i < out.size(); ++i) (*counts_out)[i] = c_.scored ? effective_freq(out[i]) : e_[out[i]].hits;
+  }
   return out;
+}
+
+void DgCore::set_epoch_scale(uint32_t scale) {
+  require(scale <= (UINT32_MAX / 128u), SS_E_INVALID, "ss_dg_set_epoch_scale: scale out of range");
+  epoch_scale_ = scale;
+  frequency_interval_ = 128u * (epoch_scale_ ? epoch_scale_ : (lm_g_ == kNone ? 1u : gated()));
 }
 
 void DgCore::set_wb_defer(bool on) {
@@ -1622,7 +1640,7 @@ void DgCore::begin_token(uint32_t seq, const std::vector<uint8_t>* run) {
     touched_.clear();
     layer_exported_ = false;
     device_floor_ = kNone;
-    frequency_interval_ = 128u * (lm_g_ == kNone ? 1u : gated());
+    frequency_interval_ = 128u * (epoch_scale_ ? epoch_scale_ : (lm_g_ == kNone ? 1u : gated()));
   }
   seq_ = seq;
   last_res_g_ = kNone;
@@ -3369,12 +3387,14 @@ void DgCore::commit_admit(const ts_dg_unit* ids, unsigned n, const std::vector<u
 // and the table is uploaded when it returns. A victim's slot is taken only after its write-back landed (kD2h synced), a
 // copy's source block is freed only after kDem is synced, a staging buffer is reused only after its last copy's event.
 DgCore::ResidentResult DgCore::make_resident(uint32_t g, const std::vector<uint32_t>& ids,
-                                             const std::vector<uint32_t>& other_kept) {
+                                             const std::vector<uint32_t>& other_kept,
+                                             const std::vector<uint32_t>* weights) {
   require(!reset_failed_, SS_E_BACKEND,
           "device-gated: the cache failed (a reset or a make_resident); close the poisoned context");
   require(g < gated(), SS_E_INVALID, "ss_dg_make_resident: gated layer out of range");
+  require(!weights || weights->size() == ids.size(), SS_E_INVALID, "ss_dg_make_resident_weighted: weights size mismatch");
   if (spec_mode_) discard_candidates();
-  ResidentResult r = place_units(g, ids, other_kept);
+  ResidentResult r = place_units(g, ids, other_kept, weights);
   if (c_.landing_blocks && c_.landing_ttl > 1 && !ids.empty()) {
     if (last_res_g_ != kNone && g != last_res_g_) {
       poll_landings();
@@ -3390,7 +3410,8 @@ DgCore::ResidentResult DgCore::make_resident(uint32_t g, const std::vector<uint3
 
 // kNone denotes a cross-layer admission batch of already validated global keys.
 DgCore::ResidentResult DgCore::place_units(uint32_t g, const std::vector<uint32_t>& ids,
-                                           const std::vector<uint32_t>& other_kept) {
+                                           const std::vector<uint32_t>& other_kept,
+                                           const std::vector<uint32_t>* weights) {
   const bool spec = g == kNone;
   auto resolve = [&](uint32_t u) { return spec ? u : key(g, u); };
   const auto t0 = std::chrono::steady_clock::now();
@@ -3913,11 +3934,12 @@ DgCore::ResidentResult DgCore::place_units(uint32_t g, const std::vector<uint32_
     }
     const uint32_t pass = prompt_last_g_ != g ? ++prompt_pass_[g] : prompt_pass_[g];
     prompt_last_g_ = g;
-    for (auto id : ids) {
-      const auto k = key(g, id);
+    for (size_t i = 0; i < ids.size(); ++i) {
+      const auto k = key(g, ids[i]);
       const uint32_t prev = last_pass_[k] == pass ? prompt_heat_[k]
                           : (prompt_heat_[k] >> std::min(31u, pass - last_pass_[k]));
-      prompt_heat_[k] = uint32_t(std::min<uint64_t>(UINT32_MAX, uint64_t(prev) + demand_weight));
+      const uint32_t w = weights ? std::min((*weights)[i], kMaxPromptWeight) : 1u;
+      prompt_heat_[k] = uint32_t(std::min<uint64_t>(UINT32_MAX, uint64_t(prev) + uint64_t(w) * demand_weight));
       last_pass_[k] = pass;
     }
   }

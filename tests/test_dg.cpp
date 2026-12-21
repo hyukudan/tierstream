@@ -8740,3 +8740,106 @@ TEST(dg_clean_victim_uses_prompt_heat) {
   r.verify();
   CHECK(r.v.what.empty());
 }
+
+TEST(dg_make_resident_weighted_prompt_heat) {
+  const auto disk = disk_flags(64, 16, 24);
+  ResRig r({32, 32}, 16, 8, 0, true, &disk, 4, 3, 0, [](DgConfig& c) {
+    c.hotpin = c.scored_auto = true;
+  });
+  r.t->set_eager(true);
+  // Unit 0: weight 1 (cold), unit 1: weight 2000 (hot), unit 2: UINT32_MAX (capped, must not overflow),
+  // unit 3: weight 0 (no heat added).
+  const std::vector<uint32_t> ids = {0, 1, 2, 3};
+  const std::vector<uint32_t> weights = {1, 2000, UINT32_MAX, 0};
+  r.core->make_resident(0, ids, {}, &weights);
+  // Mismatched weights size must be rejected.
+  const std::vector<uint32_t> bad_weights = {1};
+  bool threw = false;
+  try {
+    r.core->make_resident(0, ids, {}, &bad_weights);
+  } catch (...) {
+    threw = true;
+  }
+  CHECK(threw);
+  // Compare against unweighted call (equivalent to weight = 1) on layer 1 unit 0.
+  r.core->make_resident(1, {0}, {}, nullptr);
+  r.core->begin_token(++r.seq);
+  // After 1 decode epoch, seed_prompt() wrote exact prompt heat at epoch 0 and begin_token incremented epoch to 1.
+  CHECK(r.core->heat(0) > 9800u && r.core->heat(0) <= 10000u);
+  CHECK(r.core->heat(1) > 19600000u && r.core->heat(1) <= 20000000u);
+  CHECK(r.core->heat(2) > 640000000u && r.core->heat(2) <= 655350000u);
+  CHECK_EQ(r.core->heat(3), 0u);
+  CHECK_EQ(r.core->heat(r.core->key(1, 0)), r.core->heat(0));
+  r.verify();
+  CHECK(r.v.what.empty());
+}
+
+TEST(dg_seed_order_with_counts) {
+  const auto disk = disk_flags(64, 16, 24);
+  ResRig r({32, 32}, 16, 8, 0, true, &disk, 4, 3, 0, [](DgConfig& c) {
+    c.hotpin = c.scored_auto = true;
+  });
+  r.t->set_eager(true);
+  const std::vector<uint32_t> ids = {1, 2, 3};
+  const std::vector<uint32_t> weights = {5, 500, 50};
+  r.core->make_resident(0, ids, {}, &weights);
+
+  // During prefill (before decode), seed_order_with_counts must return real prompt_heat_ counts sorted descending.
+  std::vector<uint64_t> counts;
+  const auto order = r.core->seed_order_with_counts(&counts);
+  const auto plain = r.core->seed_order();
+  CHECK_EQ(order.size(), plain.size());
+  CHECK_EQ(counts.size(), order.size());
+  CHECK_EQ(order[0], 2u);
+  CHECK_EQ(order[1], 3u);
+  CHECK_EQ(order[2], 1u);
+  CHECK(counts[0] > counts[1] && counts[1] > counts[2]);
+  CHECK_EQ(counts[0], 500u * 10000u);
+  CHECK_EQ(counts[1], 50u * 10000u);
+  CHECK_EQ(counts[2], 5u * 10000u);
+
+  // After decode folds prompt_heat_ into heat/fast_heat, counts stay real and sorted descending.
+  r.core->begin_token(++r.seq);
+  std::vector<uint64_t> dcounts;
+  const auto dorder = r.core->seed_order_with_counts(&dcounts);
+  CHECK_EQ(dorder[0], 2u);
+  CHECK_EQ(dorder[1], 3u);
+  CHECK_EQ(dorder[2], 1u);
+  CHECK(dcounts[0] > dcounts[1] && dcounts[1] > dcounts[2]);
+  CHECK(dcounts[0] > 4900000u && dcounts[0] <= 5000000u);
+  r.verify();
+  CHECK(r.v.what.empty());
+}
+
+TEST(dg_epoch_scale_prevents_overdecay) {
+  const auto disk = disk_flags(64, 16, 24);
+  auto run_36_epochs = [&](uint32_t scale) -> uint64_t {
+    ResRig r({32, 32}, 16, 8, 0, true, &disk, 4, 3, 0, [](DgConfig& c) {
+      c.hotpin = c.scored_auto = true;
+    });
+    r.t->set_eager(true);
+    r.core->set_epoch_scale(scale);
+    if (scale) CHECK_EQ(r.core->frequency_interval(), 128u * scale);
+    else CHECK_EQ(r.core->frequency_interval(), 128u);
+    const std::vector<uint32_t> ids = {0};
+    const std::vector<uint32_t> weights = {100};
+    r.core->make_resident(0, ids, {}, &weights);
+    for (int i = 0; i < 36; ++i) r.core->begin_token(++r.seq);
+    std::vector<uint64_t> counts;
+    const auto order = r.core->seed_order_with_counts(&counts);
+    CHECK(!order.empty());
+    CHECK_EQ(order[0], 0u);
+    // Verify scale=0 resets to auto.
+    r.core->set_epoch_scale(0);
+    CHECK_EQ(r.core->frequency_interval(), 128u);
+    return counts[0];
+  };
+
+  const uint64_t unscaled = run_36_epochs(0);
+  const uint64_t scaled = run_36_epochs(36);
+  // 36 unscaled epochs decay fast_heat (half-life 24) by 2^(-36/24) ~= 0.35 (combined ~= 0.69),
+  // while scaled=36 decays 1 model token (combined ~= 0.99).
+  CHECK(scaled > 980000u);
+  CHECK(unscaled < 750000u);
+  CHECK(unscaled < scaled * 4 / 5);
+}

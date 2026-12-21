@@ -50,6 +50,7 @@ class DgCtx {
   virtual void return_arena_tail() = 0;
   virtual void prefetch_landings(int g, const int32_t* ids, int n) = 0;
   virtual void make_resident(int g, const int32_t* ids, int n) = 0;
+  virtual void make_resident_weighted(int g, const int32_t* ids, const uint32_t* weights, int n) = 0;
   // Placement rounds (ss.h SS_DG_ROUNDS): between tokens; the cancellation from any thread.
   virtual void round(const DgRoundIn& in) = 0;
   virtual const DgRoundOut& last_round() const = 0;  // the last round's result (also after a failure)
@@ -90,7 +91,8 @@ class DgCtx {
   virtual void set_sched(uint32_t wb_defer, uint32_t flush_ready) = 0;
   virtual void set_clean_evict(uint32_t on) = 0;
   virtual void set_pf_revert_unused(uint32_t on) = 0;
-  virtual uint32_t residency(ss_dg_unit* out, uint32_t cap, bool seed = false) = 0;
+  virtual void set_epoch_scale(uint32_t scale) = 0;
+  virtual uint32_t residency(ss_dg_unit* out, uint32_t cap, bool seed = false, uint64_t* counts_out = nullptr) = 0;
   // Window prefetch (ss.h: Window prefetch), between tokens.
   virtual void winpf_set(const DgWinpf& w) = 0;
   virtual void landing_hint(uint32_t target, const uint32_t* ids, uint32_t n) = 0;

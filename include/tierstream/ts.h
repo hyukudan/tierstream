@@ -237,6 +237,8 @@ TS_API ss_status ts_dg_enqueue_end(ss_ctx* c, void* stream);
 TS_API ss_status ts_dg_keep(ss_ctx* c, int g, const int32_t* ids, int n);
 TS_API ss_status ts_dg_residency(ss_ctx* c, ss_dg_unit* out, uint32_t cap, uint32_t* total);
 TS_API ss_status ts_dg_seed_order(ss_ctx* c, ss_dg_unit* out, uint32_t cap, uint32_t* total);
+TS_API ss_status ts_dg_seed_order_counts(ss_ctx* c, ss_dg_unit* out, uint64_t* counts_out, uint32_t cap, uint32_t* total);
+TS_API ss_status ts_dg_set_epoch_scale(ss_ctx* c, uint32_t scale);
 TS_API ss_status ts_dg_set_sched(ss_ctx* c, uint32_t wb_defer, uint32_t flush_ready);
 TS_API ss_status ts_dg_set_budgets(ss_ctx* c, uint32_t spare_target, uint32_t prefetch_per_layer, uint32_t prefetch_per_token);
 TS_API ss_status ts_dg_capture_bind(ss_ctx* c, ss_dg_capture_sink* sink, uint32_t size, void* user);
@@ -288,6 +290,7 @@ TS_API ss_status ts_budget_ledger_stats(const ss_budget_ledger* l, ss_budget_sta
 TS_API ss_status ts_budget_ledger_observe(ss_budget_ledger* l, const char* stage, uint64_t device_used_bytes, uint64_t host_used_bytes);
 TS_API int ts_budget_ledger_within_caps(const ss_budget_ledger* l);
 TS_API ss_status ts_dg_make_resident(ss_ctx* c, int g, const int32_t* ids, int n);
+TS_API ss_status ts_dg_make_resident_weighted(ss_ctx* c, int g, const int32_t* ids, const uint32_t* weights, int n);
 TS_API ss_status ts_dg_prefetch_landings(ss_ctx* c, int g, const int32_t* ids, int n);
 TS_API ss_status ts_dg_prune_landings(ss_ctx* c, int g, const int32_t* keep, int n);
 TS_API ss_status ts_dg_borrow_arena_tail(ss_ctx* c, uint64_t min_bytes, void** ptr, uint64_t* bytes, uint32_t* slots);
