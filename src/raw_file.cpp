@@ -363,26 +363,132 @@ uint64_t RawFile::read_split(void* dst, uint64_t n, uint64_t offset, uint64_t pa
   thread_local Event events[kMaxSplit];
   // checked before anything is issued: nothing below may throw while a read is in flight
   for (const Event& e : events) require(e.h != nullptr, SS_E_IO, "read event: error " + std::to_string(GetLastError()));
+  if (!n) return 0;
   char* p = static_cast<char*>(dst);
-  uint64_t done = 0;
-  while (done < n) {
-    // one batch of up to kMaxSplit parts in flight, completed (and handed to on_part) in order
-    OVERLAPPED ov[kMaxSplit];
-    DWORD want[kMaxSplit], got[kMaxSplit];
-    uint32_t issued = 0;
+  HANDLE h = static_cast<HANDLE>(h_);
+
+  if (!on_part) {
+    // True sliding window: as soon as any sub-read completes, immediately submit the next one.
+    struct Slot {
+      OVERLAPPED ov{};
+      uint64_t at = 0;
+      DWORD want = 0;
+      bool active = false;
+    } slots[kMaxSplit];
+    uint64_t next_at = 0;
+    uint64_t eof_at = n;
     bool eof = false;
-    DWORD error = 0;  // the first failure, reported once every issued read has completed
+    DWORD error = 0;
     uint64_t error_at = 0;
-    for (uint64_t at = done; at < n && issued < kMaxSplit; at += part) {
-      want[issued] = DWORD(std::min(part, n - at));
-      uint64_t off = offset + at;
-      ov[issued] = OVERLAPPED{};
-      ov[issued].Offset = DWORD(off & 0xFFFFFFFFu);
-      ov[issued].OffsetHigh = DWORD(off >> 32);
-      ov[issued].hEvent = events[issued].h;
-      if (!ReadFile(static_cast<HANDLE>(h_), p + at, want[issued], nullptr, &ov[issued])) {
-        DWORD e = GetLastError();
-        if (e == ERROR_HANDLE_EOF) {  // nothing was queued: this part and the rest are past the end of the file
+
+    auto issue = [&](uint32_t s) -> bool {
+      if (eof || error || next_at >= n) return false;
+      Slot& sl = slots[s];
+      sl.at = next_at;
+      sl.want = DWORD(std::min(part, n - next_at));
+      sl.ov = OVERLAPPED{};
+      const uint64_t off = offset + sl.at;
+      sl.ov.Offset = DWORD(off & 0xFFFFFFFFu);
+      sl.ov.OffsetHigh = DWORD(off >> 32);
+      sl.ov.hEvent = events[s].h;
+      next_at += sl.want;
+      if (!ReadFile(h, p + sl.at, sl.want, nullptr, &sl.ov)) {
+        const DWORD e = GetLastError();
+        if (e == ERROR_HANDLE_EOF) {
+          eof = true;
+          eof_at = std::min(eof_at, sl.at);
+          return false;
+        }
+        if (e != ERROR_IO_PENDING) {
+          error = e;
+          error_at = off;
+          return false;
+        }
+      }
+      sl.active = true;
+      return true;
+    };
+
+    uint32_t in_flight = 0;
+    for (uint32_t s = 0; s < kMaxSplit; ++s)
+      if (issue(s)) ++in_flight;
+
+    while (in_flight > 0) {
+      HANDLE wait_h[kMaxSplit];
+      uint32_t wait_s[kMaxSplit];
+      uint32_t wc = 0;
+      for (uint32_t s = 0; s < kMaxSplit; ++s) {
+        if (slots[s].active) {
+          wait_h[wc] = events[s].h;
+          wait_s[wc] = s;
+          ++wc;
+        }
+      }
+      const DWORD wr = WaitForMultipleObjects(wc, wait_h, FALSE, INFINITE);
+      auto reap_one = [&](uint32_t s, BOOL wait) {
+        Slot& sl = slots[s];
+        DWORD got = 0;
+        if (!GetOverlappedResult(h, &sl.ov, &got, wait)) {
+          const DWORD e = GetLastError();
+          if (e == ERROR_HANDLE_EOF) {
+            eof = true;
+            eof_at = std::min(eof_at, sl.at);
+          } else if (!error) {
+            error = e;
+            error_at = offset + sl.at;
+          }
+        } else if (got < sl.want) {
+          eof = true;
+          eof_at = std::min(eof_at, sl.at + got);
+        }
+        sl.active = false;
+        --in_flight;
+        if (issue(s)) ++in_flight;
+      };
+      if (wr >= WAIT_OBJECT_0 && wr < WAIT_OBJECT_0 + wc) {
+        reap_one(wait_s[wr - WAIT_OBJECT_0], TRUE);
+      } else {
+        reap_one(wait_s[0], TRUE);
+      }
+      for (uint32_t s = 0; s < kMaxSplit; ++s) {
+        if (slots[s].active && HasOverlappedIoCompleted(&slots[s].ov)) {
+          reap_one(s, FALSE);
+        }
+      }
+    }
+    if (error) fail(SS_E_IO, "read " + path_ + " at " + std::to_string(error_at) + ": error " + std::to_string(error));
+    return eof ? eof_at : n;
+  }
+
+  // With on_part: FIFO sliding ring of kMaxSplit parts so callbacks run in strict order while
+  // each completed head slot immediately launches the next sub-read without waiting for a full wave.
+  struct Slot {
+    OVERLAPPED ov{};
+    uint64_t at = 0;
+    DWORD want = 0;
+  } slots[kMaxSplit];
+  uint64_t next_at = 0;
+  uint64_t head = 0, tail = 0;
+  uint64_t done = 0;
+  bool eof = false, stopped = false;
+  DWORD error = 0;
+  uint64_t error_at = 0;
+  std::exception_ptr thrown;
+
+  auto issue_next = [&] {
+    while (!eof && !error && !stopped && next_at < n && (tail - head) < kMaxSplit) {
+      const uint32_t s = uint32_t(tail % kMaxSplit);
+      Slot& sl = slots[s];
+      sl.at = next_at;
+      sl.want = DWORD(std::min(part, n - next_at));
+      sl.ov = OVERLAPPED{};
+      const uint64_t off = offset + sl.at;
+      sl.ov.Offset = DWORD(off & 0xFFFFFFFFu);
+      sl.ov.OffsetHigh = DWORD(off >> 32);
+      sl.ov.hEvent = events[s].h;
+      if (!ReadFile(h, p + sl.at, sl.want, nullptr, &sl.ov)) {
+        const DWORD e = GetLastError();
+        if (e == ERROR_HANDLE_EOF) {
           eof = true;
           break;
         }
@@ -392,37 +498,38 @@ uint64_t RawFile::read_split(void* dst, uint64_t n, uint64_t offset, uint64_t pa
           break;
         }
       }
-      ++issued;
+      next_at += sl.want;
+      ++tail;
     }
-    // parts are handed to on_part in order as each one completes, while the later ones are still being read; every
-    // issued read is waited for before anything is thrown (none may outlive this call)
-    const uint64_t batch_start = done;
-    bool stopped = false;  // a short part (end of file), an error or an on_part exception: no more callbacks
-    std::exception_ptr thrown;
-    for (uint32_t i = 0; i < issued; ++i) {
-      got[i] = 0;
-      if (!GetOverlappedResult(static_cast<HANDLE>(h_), &ov[i], &got[i], TRUE)) {
-        DWORD e = GetLastError();
-        if (e != ERROR_HANDLE_EOF && !error) {
-          error = e;
-          error_at = offset + batch_start + uint64_t(i) * part;
-        }
+  };
+
+  issue_next();
+  while (head < tail) {
+    const uint32_t s = uint32_t(head % kMaxSplit);
+    Slot& sl = slots[s];
+    DWORD got = 0;
+    if (!GetOverlappedResult(h, &sl.ov, &got, TRUE)) {
+      const DWORD e = GetLastError();
+      if (e != ERROR_HANDLE_EOF && !error) {
+        error = e;
+        error_at = offset + sl.at;
       }
-      if (stopped || error) continue;
+    }
+    ++head;
+    if (!stopped && !error) {
       try {
-        if (on_part) on_part(p + done, got[i]);
+        on_part(p + done, got);
+        done += got;
+        if (got < sl.want) stopped = eof = true;
       } catch (...) {
         thrown = std::current_exception();
         stopped = true;
-        continue;
       }
-      done += got[i];
-      if (got[i] < want[i]) stopped = eof = true;  // end of file
     }
-    if (error) fail(SS_E_IO, "read " + path_ + " at " + std::to_string(error_at) + ": error " + std::to_string(error));
-    if (thrown) std::rethrow_exception(thrown);
-    if (eof || !issued) return done;
+    issue_next();
   }
+  if (error) fail(SS_E_IO, "read " + path_ + " at " + std::to_string(error_at) + ": error " + std::to_string(error));
+  if (thrown) std::rethrow_exception(thrown);
   return done;
 }
 
@@ -434,57 +541,88 @@ void RawFile::read_many(const Piece* reads, uint32_t n) const {
   thread_local Event events[kMaxSplit];
   // checked before anything is issued: nothing below may throw while a read is in flight
   for (const Event& e : events) require(e.h != nullptr, SS_E_IO, "read event: error " + std::to_string(GetLastError()));
+  HANDLE h = static_cast<HANDLE>(h_);
+  struct Slot {
+    OVERLAPPED ov{};
+    uint32_t index = 0;
+    bool active = false;
+  } slots[kMaxSplit];
   DWORD error = 0;  // the first failure, reported once every issued read has completed
   uint64_t error_at = 0;
-  for (uint32_t first = 0; first < n && !error;) {
-    OVERLAPPED ov[kMaxSplit];
-    bool issued[kMaxSplit] = {};
-    const uint32_t count = std::min<uint32_t>(kMaxSplit, n - first);
-    for (uint32_t i = 0; i < count; ++i) {
-      const Piece& r = reads[first + i];
-      ov[i] = OVERLAPPED{};
-      ov[i].Offset = DWORD(r.offset & 0xFFFFFFFFu);
-      ov[i].OffsetHigh = DWORD(r.offset >> 32);
-      ov[i].hEvent = events[i].h;
+  uint32_t next = 0, in_flight = 0;
+
+  auto fill = [&] {
+    for (uint32_t s = 0; s < kMaxSplit && next < n && !error; ++s) {
+      if (slots[s].active) continue;
+      const uint32_t idx = next++;
+      const Piece& r = reads[idx];
       if (test_fail_piece_hit()) {
-        if (!error) {
-          error = ERROR_READ_FAULT;
-          error_at = r.offset;
-        }
-        continue;
+        error = ERROR_READ_FAULT;
+        error_at = r.offset;
+        break;
       }
       if (r.bytes > 0xFFFFFFFFull || r.offset > size_ || r.bytes > size_ - r.offset) {
-        if (!error) {
-          error = ERROR_INVALID_PARAMETER;
-          error_at = r.offset;
-        }
-        continue;
+        error = ERROR_INVALID_PARAMETER;
+        error_at = r.offset;
+        break;
       }
-      if (!ReadFile(static_cast<HANDLE>(h_), r.dst, DWORD(r.bytes), nullptr, &ov[i])) {
+      Slot& sl = slots[s];
+      sl.index = idx;
+      sl.ov = OVERLAPPED{};
+      sl.ov.Offset = DWORD(r.offset & 0xFFFFFFFFu);
+      sl.ov.OffsetHigh = DWORD(r.offset >> 32);
+      sl.ov.hEvent = events[s].h;
+      if (!ReadFile(h, r.dst, DWORD(r.bytes), nullptr, &sl.ov)) {
         const DWORD e = GetLastError();
         if (e != ERROR_IO_PENDING) {
-          if (!error) {
-            error = e;
-            error_at = r.offset;
-          }
-          continue;
+          error = e;
+          error_at = r.offset;
+          break;
         }
       }
-      issued[i] = true;
+      sl.active = true;
+      ++in_flight;
     }
-    uint32_t in_flight = 0;
-    for (uint32_t i = 0; i < count; ++i) in_flight += issued[i] ? 1u : 0u;
-    note_in_flight(in_flight);
-    for (uint32_t i = 0; i < count; ++i) {
-      if (!issued[i]) continue;
-      DWORD got = 0;
-      const BOOL ok = GetOverlappedResult(static_cast<HANDLE>(h_), &ov[i], &got, TRUE);
-      if ((!ok || got != reads[first + i].bytes) && !error) {
-        error = ok ? DWORD(ERROR_HANDLE_EOF) : GetLastError();
-        error_at = reads[first + i].offset;
+    if (in_flight) note_in_flight(in_flight);
+  };
+
+  auto reap = [&](uint32_t s, BOOL wait) {
+    Slot& sl = slots[s];
+    DWORD got = 0;
+    const BOOL ok = GetOverlappedResult(h, &sl.ov, &got, wait);
+    const Piece& r = reads[sl.index];
+    if ((!ok || got != r.bytes) && !error) {
+      error = ok ? DWORD(ERROR_HANDLE_EOF) : GetLastError();
+      error_at = r.offset;
+    }
+    sl.active = false;
+    --in_flight;
+  };
+
+  fill();
+  while (in_flight > 0) {
+    HANDLE wait_h[kMaxSplit];
+    uint32_t wait_s[kMaxSplit];
+    uint32_t wc = 0;
+    for (uint32_t s = 0; s < kMaxSplit; ++s) {
+      if (slots[s].active) {
+        wait_h[wc] = events[s].h;
+        wait_s[wc] = s;
+        ++wc;
       }
     }
-    first += count;
+    const DWORD wr = WaitForMultipleObjects(wc, wait_h, FALSE, INFINITE);
+    if (wr >= WAIT_OBJECT_0 && wr < WAIT_OBJECT_0 + wc) {
+      reap(wait_s[wr - WAIT_OBJECT_0], TRUE);
+    } else {
+      reap(wait_s[0], TRUE);
+    }
+    for (uint32_t s = 0; s < kMaxSplit; ++s) {
+      if (slots[s].active && HasOverlappedIoCompleted(&slots[s].ov)) {
+        reap(s, FALSE);
+      }
+    }
+    fill();
   }
   if (error) fail(SS_E_IO, "read " + path_ + " at " + std::to_string(error_at) + ": error " + std::to_string(error));
 }
