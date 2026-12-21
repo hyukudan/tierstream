@@ -13,6 +13,9 @@
 #include "errors.hpp"
 #include "source_file.hpp"
 #include "xxh64.hpp"
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <immintrin.h>
+#endif
 namespace ts {
 namespace {
 struct Span { size_t source; uint64_t offset, bytes; char* dst; uint64_t room; };
@@ -122,16 +125,28 @@ DgLoadStats dg_load_pipeline(const Desc& d, const std::vector<DgLoadUnit>& input
       if (host_batches[i].need <= r) return i;
     return host_batches.size();
   };
+  // Fix #4: open each source once (or reuse matching context sources) and share thread-safe handles across workers.
+  std::vector<std::unique_ptr<SourceFile>> owned_files;
+  std::vector<const SourceFile*> files(d.sources.size(), nullptr);
+  if (sources) {
+    for (size_t i = 0; i < d.sources.size(); ++i) {
+      if ((*sources)[i]->direct() == direct || (*sources)[i]->session()) {
+        files[i] = (*sources)[i].get();
+      } else {
+        owned_files.push_back(open_source(d.sources[i].path, direct, nullptr, (*sources)[i]->identity()));
+        files[i] = owned_files.back().get();
+      }
+    }
+  } else {
+    owned_files.reserve(d.sources.size());
+    for (size_t i = 0; i < d.sources.size(); ++i) {
+      owned_files.push_back(open_source(d.sources[i].path, direct, nullptr, FileIdentity()));
+      files[i] = owned_files.back().get();
+    }
+  }
   auto worker = [&] {
     try {
-      std::vector<std::unique_ptr<SourceFile>> files;
       std::vector<std::unique_ptr<File>> buffered(d.sources.size());
-      for (size_t i = 0; i < d.sources.size(); ++i) {
-        const auto& src = d.sources[i];
-        // a worker's own handle on the same file as the context's open source (bound, identity checked)
-        files.push_back(open_source(src.path, direct, sources ? (*sources)[i]->session() : nullptr,
-                                    sources ? (*sources)[i]->identity() : FileIdentity()));
-      }
       for (;;) {
         Batch b{}; size_t bi = 0;
         bool done = false;
@@ -162,14 +177,27 @@ DgLoadStats dg_load_pipeline(const Desc& d, const std::vector<DgLoadUnit>& input
         const Layer& layer = d.layers[size_t(units[b.first].layer)];
         std::vector<Span> spans;
         std::vector<DgLoadCopy> copies;
+        bool host_needs_pad = false;
         uint64_t part_base = 0;
         for (size_t p = 0; p < layer.parts.size(); ++p) {
           const Part& part = layer.parts[p];
+          const auto& file = *files[size_t(part.source)];
+          const uint64_t al = file.alignment(std::max<uint64_t>(4096, d.sources[size_t(part.source)].align));
           for (size_t j = 0; j < b.count; ++j) {
             const auto& u = units[b.first+j];
             char* home = b.resident ? nullptr : u.host ? u.host : blocks->block(uint64_t(u.block));
             char* dst = b.resident ? buffers[bi] + part_base * b.count + j * part.bytes : home + part_base;
-            spans.push_back({size_t(part.source), part.offset + uint64_t(u.unit) * part.stride, part.bytes, dst, b.resident ? 0 : layer.unit_bytes-part_base});
+            const uint64_t off = part.offset + uint64_t(u.unit) * part.stride;
+            uint64_t room = 0;
+            if (!b.resident) {
+              const bool aligned = !file.direct() ||
+                                   (off % al == 0 && part.bytes % al == 0 && uintptr_t(dst) % al == 0);
+              if (!aligned) {
+                room = layer.unit_bytes - part_base;
+                host_needs_pad = true;
+              }
+            }
+            spans.push_back({size_t(part.source), off, part.bytes, dst, room});
             if (b.resident) copies.push_back({u.slot, p, dst, part.bytes});
           }
           part_base += part.bytes;
@@ -177,7 +205,8 @@ DgLoadStats dg_load_pipeline(const Desc& d, const std::vector<DgLoadUnit>& input
         std::sort(spans.begin(), spans.end(), [&](const Span& a, const Span& rhs) {
           // Host covering reads may overwrite later, unread parts in this home.
           // Visit destination order and compact immediately; never touch a prior part.
-          if (!b.resident) return uintptr_t(a.dst) < uintptr_t(rhs.dst);
+          // Aligned direct or buffered host batches never need overlap padding, so sort by (source, offset).
+          if (!b.resident && host_needs_pad) return uintptr_t(a.dst) < uintptr_t(rhs.dst);
           return a.source < rhs.source || (a.source == rhs.source && a.offset < rhs.offset);
         });
         // Repack coalesced resident ranges at aligned addresses with prefix/suffix
@@ -613,26 +642,86 @@ void DgBlockAlloc::subscribe(std::function<void()> notify) {
 
 void DgBlockAlloc::run() {
   using Clock = std::chrono::steady_clock;
-  for (size_t c = 0; c < counts_.size() && !cancel_.load(std::memory_order_acquire); ++c) {
-    const auto t = Clock::now();
-    void* p = nullptr;
-    try {
-      p = alloc_(c, counts_[c] * stride_);
-    } catch (...) {
+  const size_t n = counts_.size();
+  const size_t workers = std::min<size_t>(4, n);
+  if (workers <= 1) {
+    for (size_t c = 0; c < n && !cancel_.load(std::memory_order_acquire); ++c) {
+      const auto t = Clock::now();
+      void* p = nullptr;
+      try {
+        p = alloc_(c, counts_[c] * stride_);
+      } catch (...) {
+        seconds_ += std::chrono::duration<double>(Clock::now() - t).count();
+        std::lock_guard<std::mutex> lk(mu_);
+        error_ = std::current_exception();
+        failed_.store(true, std::memory_order_release);
+        if (notify_) notify_();
+        break;
+      }
       seconds_ += std::chrono::duration<double>(Clock::now() - t).count();
       std::lock_guard<std::mutex> lk(mu_);
-      error_ = std::current_exception();
-      failed_.store(true, std::memory_order_release);
+      ptrs_[c] = p;
+      ready_.store(c + 1, std::memory_order_release);
       if (notify_) notify_();
-      break;
     }
-    seconds_ += std::chrono::duration<double>(Clock::now() - t).count();
+    done_at_ = Clock::now();
     std::lock_guard<std::mutex> lk(mu_);
-    ptrs_[c] = p;
-    ready_.store(c + 1, std::memory_order_release);
     if (notify_) notify_();
+    return;
+  }
+
+  const auto run_start = Clock::now();
+  std::atomic<size_t> next{0};
+  std::atomic<size_t> failed_at{n};
+  std::vector<uint8_t> done(n, 0);
+  std::vector<std::thread> pool;
+  pool.reserve(workers);
+  for (size_t w = 0; w < workers; ++w) {
+    pool.emplace_back([&] {
+      for (;;) {
+        const size_t c = next.fetch_add(1, std::memory_order_relaxed);
+        if (c >= n) break;
+        const bool is_failed = failed_.load(std::memory_order_acquire);
+        if (is_failed) {
+          if (c >= failed_at.load(std::memory_order_acquire)) break;
+        } else if (cancel_.load(std::memory_order_acquire)) {
+          break;
+        }
+        void* p = nullptr;
+        try {
+          p = alloc_(c, counts_[c] * stride_);
+        } catch (...) {
+          std::lock_guard<std::mutex> lk(mu_);
+          const size_t prev_fail = failed_at.load(std::memory_order_relaxed);
+          if (c < prev_fail) {
+            failed_at.store(c, std::memory_order_release);
+            error_ = std::current_exception();
+          }
+          failed_.store(true, std::memory_order_release);
+          cancel_.store(true, std::memory_order_release);
+          if (notify_) notify_();
+          break;
+        }
+        std::lock_guard<std::mutex> lk(mu_);
+        ptrs_[c] = p;
+        done[c] = 1;
+        size_t r = ready_.load(std::memory_order_relaxed);
+        while (r < n && done[r]) ++r;
+        ready_.store(r, std::memory_order_release);
+        if (notify_) notify_();
+      }
+    });
+  }
+  for (auto& t : pool) t.join();
+  const size_t r = ready_.load(std::memory_order_acquire);
+  for (size_t c = r; c < n; ++c) {
+    if (ptrs_[c]) {
+      release_(ptrs_[c]);
+      ptrs_[c] = nullptr;
+    }
   }
   done_at_ = Clock::now();
+  seconds_ = std::chrono::duration<double>(done_at_ - run_start).count();
   std::lock_guard<std::mutex> lk(mu_);
   if (notify_) notify_();
 }
@@ -1048,10 +1137,24 @@ void DgReadPool::abort(void* handle) noexcept {
 }
 
 bool DgReadPool::wait_slice(void* handle) {
-  std::unique_lock<std::mutex> lock(mu_);
-  return done_cv_.wait_for(lock, std::chrono::microseconds(25), [handle] {
-    return static_cast<Job*>(handle)->done;
-  });
+  auto* p = static_cast<Job*>(handle);
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(25);
+  for (int iter = 0;; ++iter) {
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      if (p->done) return true;
+    }
+    if (std::chrono::steady_clock::now() >= deadline) return false;
+    if (iter < 16) {
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+      _mm_pause();
+#elif defined(__x86_64__) || defined(__i386__)
+      __builtin_ia32_pause();
+#endif
+    } else {
+      std::this_thread::yield();
+    }
+  }
 }
 
 bool DgReadPool::done(void* handle) {
