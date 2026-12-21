@@ -831,7 +831,7 @@ class DgCore {
   void drain_layer(uint32_t g, const uint32_t* ids, uint32_t n, const std::function<void()>& poll);  // every demand record, layer g's routed prefetches
   void enter();                      // a public entry point: counted, the demand records drained
   void undo_pending(const Pending& p);
-  void finish_pending(const Pending& p);
+  DgTransport::Stream finish_pending(const Pending& p);
   bool evict_other_layer(uint32_t g, uint32_t candidate);  // layer tokens: one device unit of a gated layer != g back to a free block
   void apply_wb_defer();
   void issue_prior();  // window_hint's prior prefetches

@@ -207,7 +207,7 @@ inline ts_status plan_discrete(const ts_desc* d, uint64_t free_device, uint64_t 
   o.dg_inclusive_blocks = std::min(limits.inclusive_blocks, b.host_spare_units ? b.host_spare_units - 1 : 0u);
   o.backend = TS_BACKEND_CUDA;
   o.dg_disk_queue = TS_DG_DISK_QUEUE_AUTO;
-  o.dg_disk_staging = 8;
+  o.dg_disk_staging = 0;
 
   const uint64_t bytes = ts_desc_unit_bytes(d, 0);
   ts_budget_in in;

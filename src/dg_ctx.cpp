@@ -301,6 +301,9 @@ class DeviceTransport final : public DgTransport {
       const cudaError_t err = cudaMemcpyBatchAsync(dsts, srcs, sizes, n, &attr, &attr_idx, 1, s_[s]);
       if (err == cudaSuccess) return;
       cudaGetLastError();
+      if (batch_h2d_fallbacks_.fetch_add(1, std::memory_order_relaxed) == 0)
+        std::fprintf(stderr, "tierstream: cudaMemcpyBatchAsync (h2d) failed (%s); falling back to per-part copies\n",
+                     cudaGetErrorString(err));
     }
 #endif
     for (size_t p = 0; p < n; ++p)
@@ -327,6 +330,9 @@ class DeviceTransport final : public DgTransport {
       const cudaError_t err = cudaMemcpyBatchAsync(dsts, srcs, sizes, n, &attr, &attr_idx, 1, s_[kD2h]);
       if (err == cudaSuccess) return;
       cudaGetLastError();
+      if (batch_d2h_fallbacks_.fetch_add(1, std::memory_order_relaxed) == 0)
+        std::fprintf(stderr, "tierstream: cudaMemcpyBatchAsync (d2h) failed (%s); falling back to per-part copies\n",
+                     cudaGetErrorString(err));
     }
 #endif
     for (size_t p = 0; p < n; ++p)
@@ -592,6 +598,8 @@ class DeviceTransport final : public DgTransport {
   cudaEvent_t demand_ev_ = nullptr;
   int32_t* table_pin_ = nullptr;  // keys entries
   bool full_duplex_ce_ = false;
+  std::atomic<uint64_t> batch_h2d_fallbacks_{0};
+  std::atomic<uint64_t> batch_d2h_fallbacks_{0};
 #endif
   bool flush_ready_ = false;
 };
