@@ -182,7 +182,7 @@ uint32_t dg_disk_locations(const Desc& d, const ss_options& o) {
 }
 
 uint32_t dg_auto_disk_queue(uint32_t locations, uint32_t staging_option) {
-  const uint32_t q = uint32_t(std::min<uint64_t>(std::max<uint64_t>(uint64_t(6) * locations, 6), 24));  // 6..24
+  const uint32_t q = uint32_t(std::min<uint64_t>(std::max<uint64_t>(uint64_t(6) * locations, 8), 24));  // 8..24
   return staging_option ? std::min(q, staging_option) : q;  // reads in flight are bounded by the staging buffers
 }
 

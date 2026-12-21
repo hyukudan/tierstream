@@ -913,6 +913,7 @@ class DgCore {
   ResidentResult place_units(uint32_t, const std::vector<uint32_t>&, const std::vector<uint32_t>&);
   bool spec_mode_ = false, original_no_admit_ = false, spec_in_place_ = false;
   uint32_t pending_candidates_ = 0;
+  uint32_t last_rows_ = 1;
   ts_dg_admit_stats admit_{};
   std::vector<uint8_t> candidates_;
   std::vector<uint32_t> cached_banks_, cached_stages_, cached_lands_, spec_coming_;

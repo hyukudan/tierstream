@@ -1702,12 +1702,12 @@ TEST(library_planner_equals_the_open) {
 // to the queue; no disk tier = no reader (not refused); the planner (ss_budget_in_dg_library) bills the open's readers.
 TEST(dg_disk_queue_auto) {
   // the rule
-  CHECK_EQ(ss::dg_auto_disk_queue(1, 0), 6u);
+  CHECK_EQ(ss::dg_auto_disk_queue(1, 0), 8u);
   CHECK_EQ(ss::dg_auto_disk_queue(2, 0), 12u);
   CHECK_EQ(ss::dg_auto_disk_queue(3, 0), 18u);
   CHECK_EQ(ss::dg_auto_disk_queue(4, 0), 24u);
   CHECK_EQ(ss::dg_auto_disk_queue(5, 0), 24u);  // clamped
-  CHECK_EQ(ss::dg_auto_disk_queue(0, 0), 6u);
+  CHECK_EQ(ss::dg_auto_disk_queue(0, 0), 8u);
   CHECK_EQ(ss::dg_auto_disk_queue(3, 5), 5u);  // an explicit smaller staging caps it
   CHECK_EQ(ss::dg_auto_disk_queue(1, 1), 1u);
   CHECK_EQ(ss::dg_auto_disk_queue(2, 200), 12u);
@@ -1786,7 +1786,7 @@ TEST(dg_disk_queue_auto) {
   };
   std::string wd;
   // 1, 2, 3, 4 and 5 locations, default staging
-  const uint32_t want[5] = {6, 12, 18, 24, 24};
+  const uint32_t want[5] = {8, 12, 18, 24, 24};
   for (size_t k = 0; k <= 4; ++k) {
     const ss_options o = opts(SS_DG_DISK_QUEUE_AUTO, 0, k, true, &wd);
     CHECK_EQ(ss::dg_disk_locations(d, o), uint32_t(k + 1));
@@ -1817,7 +1817,7 @@ TEST(dg_disk_queue_auto) {
     ss_options o = opts(SS_DG_DISK_QUEUE_AUTO, 0, 0, true, &wd);
     o.weight_dirs = nullptr;
     const ss::DgLayout x = ss::dg_layout(d, p3, o);
-    CHECK_EQ(x.disk_queue, 6u);
+    CHECK_EQ(x.disk_queue, 8u);
     CHECK_EQ(x.disk_locations, 1u);
     planner_equals_open(o, x);
   }
