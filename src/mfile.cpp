@@ -96,7 +96,8 @@ struct Buffer {
 // synchronous read on every hint worker leaves the whole demand lane free.
 class Pool : public std::enable_shared_from_this<Pool> {
   struct PieceJob {
-    explicit PieceJob(std::function<void()> fn) : run(std::move(fn)) {}
+    template <typename F>
+    explicit PieceJob(F&& fn) : run(std::forward<F>(fn)) {}
     std::packaged_task<void()> run;
     bool queued = false, promoted = false, claimed = false;  // protected by the owning pool mutex
   };
@@ -127,8 +128,9 @@ class Pool : public std::enable_shared_from_this<Pool> {
     } catch (...) { stop(); throw; }
   }
   ~Pool() { stop(); }
-  std::future<void> submit(std::function<void()> fn, ReadLease lease = current_read) {
-    auto job = std::make_shared<PieceJob>(std::move(fn));
+  template <typename F>
+  std::future<void> submit(F&& fn, ReadLease lease = current_read) {
+    auto job = std::make_shared<PieceJob>(std::forward<F>(fn));
     auto future = job->run.get_future();
     if (lease.promotion) {
       // A promotion adds a demand heap reference to the same job. The
@@ -184,26 +186,27 @@ class Pool : public std::enable_shared_from_this<Pool> {
     if (!slow_) baseline_ += (p95 - baseline_) / 8;
   }
   void worker(Lane& lane) {
+    const bool measure = &lane == &demand_;
     for (;;) {
-      Task task;
+      std::shared_ptr<PieceJob> job;
       {
         std::unique_lock<std::mutex> lock(mu_);
         lane.cv.wait(lock, [&] { return stopping_ || ready(lane); });
         if (lane.jobs.empty()) return;
-        task = lane.jobs.top();
+        job = std::move(const_cast<Task&>(lane.jobs.top()).job);
         lane.jobs.pop();
-        if (task.job->claimed) {
+        if (job->claimed) {
           wake_idle();
           continue;
         }
-        task.job->claimed = true;
+        job->claimed = true;
         ++lane.active;
       }
-      const auto begin = Clock::now();
-      task.job->run();
+      const auto begin = measure ? Clock::now() : Clock::time_point{};
+      job->run();
       {
         std::lock_guard<std::mutex> lock(mu_);
-        if (&lane == &demand_) sample(Clock::now() - begin);
+        if (measure) sample(Clock::now() - begin);
         --lane.active;
         wake_idle();
       }
@@ -547,11 +550,16 @@ struct MFile::Impl {
                        ? chunk_loc[size_t(c)] : 0;
       static const bool expert_share = [] {
         const char* v = std::getenv("STRIX_TS_EXPERT_SHARE");
-        return v && (v[0] == '1' || v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y');
+        if (!v || !*v) return true;
+        return v[0] != '0' && v[0] != 'f' && v[0] != 'F' && v[0] != 'n' && v[0] != 'N';
       }();
       if ((!grid.expert_bytes || expert_share) && loc && share && !prefer_stripe.load()) {
         double s0 = (*share)[0], s1 = (*share)[loc];
-        if (s1 <= 0 || (s0 > 0 && double(given[0] + bytes) / s0 < double(given[loc] + bytes) / s1)) loc = 0;
+        // For stripe-v2, keep the first chunk on an idle secondary so measurement jitter or a transient spike
+        // cannot permanently starve it (and stop EWMA recovery); spill subsequent chunks to balance load.
+        const bool may_spill = !grid.expert_bytes || given[loc] > 0;
+        if (may_spill && (s1 <= 0 || (s0 > 0 && double(given[0] + bytes) / s0 < double(given[loc] + bytes) / s1)))
+          loc = 0;
       }
       given[loc] += bytes;
       uint64_t phys = loc ? uint64_t(chunk_slot[size_t(c)]) * chunk + (at - grid.offset(c)) : at;
@@ -1223,6 +1231,27 @@ void MFile::preadv(const ss_mfile_io* ios, uint32_t n) {
     pieces.swap(scattered);
   }
   auto issue_small = [&] {
+    struct EventPool {
+      std::vector<HANDLE> handles;
+      ~EventPool() {
+        for (HANDLE h : handles) if (h) CloseHandle(h);
+      }
+      HANDLE acquire() {
+        if (!handles.empty()) {
+          HANDLE h = handles.back();
+          handles.pop_back();
+          return h;
+        }
+        return CreateEventW(nullptr, TRUE, FALSE, nullptr);
+      }
+      void release(HANDLE h) {
+        if (!h) return;
+        constexpr size_t kMaxCached = 256;
+        if (handles.size() < kMaxCached) handles.push_back(h);
+        else CloseHandle(h);
+      }
+    };
+    thread_local EventPool event_pool;
     struct Pending {
       Impl::Piece piece;
       OVERLAPPED ov{};
@@ -1230,7 +1259,10 @@ void MFile::preadv(const ss_mfile_io* ios, uint32_t n) {
       bool ok = true, issued = false;
       int fault = 0;
       Clock::time_point start;
-      ~Pending() { if (ov.hEvent) CloseHandle(ov.hEvent); }
+      EventPool* pool = nullptr;
+      ~Pending() {
+        if (ov.hEvent) pool->release(ov.hEvent);
+      }
     };
     std::vector<std::unique_ptr<Pending>> pending;
     pending.reserve(pieces.size());
@@ -1239,9 +1271,10 @@ void MFile::preadv(const ss_mfile_io* ios, uint32_t n) {
       if (p.loc && !impl_->use_secondary(p)) { p.loc = 0; p.phys = p.logical; }
       auto q = std::make_unique<Pending>();
       q->piece = p;
+      q->pool = &event_pool;
       q->ov.Offset = DWORD(p.phys);
       q->ov.OffsetHigh = DWORD(p.phys >> 32);
-      q->ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+      q->ov.hEvent = event_pool.acquire();
       require(q->ov.hEvent != nullptr, SS_E_IO, "mfile preadv event creation failed");
       pending.push_back(std::move(q));
     }
