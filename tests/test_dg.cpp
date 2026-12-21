@@ -8673,3 +8673,70 @@ TEST(dg_pcie_full_duplex_and_dirty_upload) {
     m->core->check();
   }
 }
+
+TEST(dg_landing_ages_across_layers) {
+  const auto disk = land_disk();
+  ResRig r({24, 24, 24}, 24, 8, 8, false, &disk, 4, 3, 0u, land_tweak(2, 4));
+  r.t->set_eager(true);
+  // land_disk() = disk_flags(72, 24, 28): layer 1 ids 10..11 (keys 34..35) and layer 2 id 12 (key 60) are on file.
+  const int32_t l1_ids[] = {10, 11};
+  r.core->prefetch_landings(1, l1_ids, 2);
+  CHECK_EQ(r.core->landing_free(), 0u);
+  // make_resident on layer 1 sets last_res_g_ = 1 without aging layer 1's own landings.
+  r.core->make_resident(1, {0}, {});
+  const int32_t l2_id = 12;
+  r.core->prefetch_landings(2, &l2_id, 1);
+  CHECK_EQ(r.core->stats().landing_dropped_full, 1u);
+  // Moving make_resident to layer 0 ages unpromoted landings from other layers (capped at ttl - 1).
+  r.core->make_resident(0, {0}, {});
+  r.verify();
+  CHECK(r.v.what.empty());
+  // Now the full landing pool can recycle the aged stale block instead of dropping.
+  r.core->prefetch_landings(2, &l2_id, 1);
+  CHECK_EQ(r.core->stats().landing_expired, 1u);
+  CHECK_EQ(r.core->stats().landing_dropped_full, 1u);
+  CHECK(r.core->home(r.core->key(2, 12)) != DgCore::Home::File);
+  r.verify();
+  CHECK(r.v.what.empty());
+}
+
+TEST(dg_prompt_heat_per_layer_pass) {
+  const auto disk = disk_flags(64, 16, 24);
+  ResRig r({32, 32}, 16, 8, 0, true, &disk, 4, 3, 0, [](DgConfig& c) {
+    c.hotpin = c.scored_auto = true;
+  });
+  r.t->set_eager(true);
+  // Six separate groups within one chunk on layer 0 must share one pass (no 1/32 decay across sorted IDs).
+  for (uint32_t g = 0; g < 6; ++g) r.core->make_resident(0, {g}, {});
+  // Transition to layer 1 and back to layer 0: chunk 2 for expert 6.
+  r.core->make_resident(1, {0}, {});
+  r.core->make_resident(0, {6}, {});
+  r.core->begin_token(++r.seq);
+  // All 6 groups from chunk 1 decayed equally (1/2 of chunk 2), rather than group 0 being 1/32 of group 5.
+  CHECK_EQ(r.core->heat(0), r.core->heat(5));
+  CHECK(r.core->heat(6) > r.core->heat(0));
+  r.verify();
+  CHECK(r.v.what.empty());
+}
+
+TEST(dg_clean_victim_uses_prompt_heat) {
+  // 0..7 on device (8 slots), 8..15 on host (8 blocks, 0 free), 16..23 on file.
+  const auto disk = disk_flags(24, 8, 16);
+  ResRig r({24}, 8, 0, 0, true, &disk, 8, 3, 0, [](DgConfig& c) {
+    c.hotpin = c.scored_auto = c.wb_defer = true;
+  });
+  r.t->set_eager(true);
+  // Warm up unit 0 with prompt heat during cold start (no decode tokens yet); host units 8..15 have heat == 0.
+  r.core->make_resident(0, {0}, {});
+  // Hold 1..7 so unit 0 is the sole victim when loading file unit 16.
+  // clean_victim must compare prompt_heat_ and drop a cold RAM block instead of dropping unit 0 to file.
+  r.core->make_resident(0, {16}, {1, 2, 3, 4, 5, 6, 7});
+  CHECK(r.core->home(0) == DgCore::Home::Host);
+  CHECK(r.core->block_of(0) >= 0);
+  uint32_t host_dropped = 0;
+  for (uint32_t k = 8; k < 16; ++k)
+    if (r.core->home(k) == DgCore::Home::File) ++host_dropped;
+  CHECK_EQ(host_dropped, 1u);
+  r.verify();
+  CHECK(r.v.what.empty());
+}

@@ -790,6 +790,7 @@ class DgCore {
   int32_t take_bank_slot(uint32_t g);
   bool hotpin() const { return c_.hotpin && c_.disk_tier && c_.scored && !(spec_mode_ ? original_no_admit_ : c_.no_admit); }
   uint32_t frequency(uint32_t k) const;
+  uint32_t effective_freq(uint32_t k) const;
   uint32_t decayed(const Entry& x, uint32_t heat, uint32_t half_life) const;
   int32_t promote_block(uint32_t prior, bool first_touch = false);
   static constexpr uint32_t demand_weight = 10000;
@@ -882,6 +883,8 @@ class DgCore {
   void unlink_landed(uint32_t k);
   void refresh_landed(uint32_t k);
   uint32_t oldest_ = kNone, newest_ = kNone;
+  uint32_t last_res_g_ = kNone;
+  uint32_t prompt_last_g_ = kNone;
   void seed_prompt();
   std::vector<uint32_t> prompt_pass_, last_pass_, prompt_heat_, cold_;
   void reclaim_lands(bool synced = false);

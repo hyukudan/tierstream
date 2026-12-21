@@ -259,11 +259,11 @@ bool DgCore::clean_victim(uint32_t k, const std::vector<uint8_t>* hold) {
     return clean_now();
   if (!hold && !cold_.empty() && free_blocks_.empty()) return true;
   if (!free_blocks_.empty()) return false;
-  uint32_t best = frequency(k), victim = kNone, sampled = 0;
+  uint32_t best = effective_freq(k), victim = kNone, sampled = 0;
   for (uint32_t h = htail_; best && h != kNone && sampled < 16; h = e_[h].hprev) {
     if (hold && (*hold)[h]) continue;
     ++sampled;
-    const uint32_t score = frequency(h);
+    const uint32_t score = effective_freq(h);
     if (score < best) {
       best = score;
       victim = h;
@@ -282,7 +282,7 @@ uint32_t DgCore::coldest_host(const std::vector<uint8_t>* skip) const {
   for (uint32_t k = htail_; k != kNone && sampled < 16; k = e_[k].hprev) {
     if (skip && (*skip)[k]) continue;
     ++sampled;
-    const uint32_t score = c_.scored ? frequency(k) : 0;
+    const uint32_t score = c_.scored ? effective_freq(k) : 0;
     if (victim == kNone || score < best) {
       victim = k;
       best = score;
@@ -1022,6 +1022,17 @@ uint32_t DgCore::frequency(uint32_t k) const {
   return dg_frequency(x.hits, epoch_ - x.demand_epoch, frequency_interval_);
 }
 
+uint32_t DgCore::effective_freq(uint32_t k) const {
+  uint32_t freq = frequency(k);
+  if (!prompt_heat_.empty()) {
+    const uint32_t g = gated_of(k);
+    const uint32_t age = prompt_pass_[g] - last_pass_[k];
+    const uint32_t hint = prompt_heat_[k] >> std::min(31u, age);
+    freq = std::max(freq, hint);
+  }
+  return freq;
+}
+
 // Reserve the final pinned destination before submitting I/O. Prefer redundant
 // backing over a unique warm home. Compare against the least frequent host,
 // breaking ties in LRU order. A failed read returns the block via undo_pending.
@@ -1614,6 +1625,7 @@ void DgCore::begin_token(uint32_t seq, const std::vector<uint8_t>* run) {
     frequency_interval_ = 128u * (lm_g_ == kNone ? 1u : gated());
   }
   seq_ = seq;
+  last_res_g_ = kNone;
   pf_token_ = 0;
   demand_free_used_ = 0;
   std::fill(pf_layer_.begin(), pf_layer_.end(), 0);
@@ -2847,12 +2859,7 @@ DgCore::ScoreCand DgCore::score_candidate(uint32_t g, uint32_t u, uint64_t D, co
   // Hotpin uses demand equivalents in Q16, with a 45:35 slow/fast mix
   // inside frequency() and 20% for conditional transition probability.
   if (hotpin()) {
-    uint32_t freq = frequency(cd.key);
-    if (!prompt_heat_.empty()) {
-      const uint32_t age = prompt_pass_[g] - last_pass_[cd.key];
-      const uint32_t hint = prompt_heat_[cd.key] >> std::min(31u, age);
-      freq = std::max(freq, hint);
-    }
+    const uint32_t freq = effective_freq(cd.key);
     cd.s = 80ull * freq * 65536 / demand_weight;
     if (l.cur.empty() || (cutoff && !cand_less(cd, *cutoff))) return cd;
     uint64_t sum = 0;
@@ -2949,6 +2956,9 @@ void DgCore::reset_score() {
     l.list_epoch = 0;
   }
   prompt_pass_.clear();
+  last_pass_.clear();
+  prompt_heat_.clear();
+  prompt_last_g_ = kNone;
   for (auto k : cold_) e_[k].cold_index = kNone;
   cold_.clear();
   epoch_ = 0;
@@ -3364,7 +3374,18 @@ DgCore::ResidentResult DgCore::make_resident(uint32_t g, const std::vector<uint3
           "device-gated: the cache failed (a reset or a make_resident); close the poisoned context");
   require(g < gated(), SS_E_INVALID, "ss_dg_make_resident: gated layer out of range");
   if (spec_mode_) discard_candidates();
-  return place_units(g, ids, other_kept);
+  ResidentResult r = place_units(g, ids, other_kept);
+  if (c_.landing_blocks && c_.landing_ttl > 1 && !ids.empty()) {
+    if (last_res_g_ != kNone && g != last_res_g_) {
+      poll_landings();
+      const uint32_t cap = std::max<uint32_t>(c_.landing_ttl, 1) - 1;
+      for (uint32_t k = oldest_; k != kNone; k = e_[k].newer)
+        if (e_[k].home == Home::Landed && gated_of(k) != g && e_[k].land_age < cap)
+          ++e_[k].land_age;
+    }
+    last_res_g_ = g;
+  }
+  return r;
 }
 
 // kNone denotes a cross-layer admission batch of already validated global keys.
@@ -3890,10 +3911,13 @@ DgCore::ResidentResult DgCore::place_units(uint32_t g, const std::vector<uint32_
       prompt_heat_.assign(keys_, 0);
       prompt_pass_.assign(gated(), 0);
     }
-    const auto pass = ++prompt_pass_[g];
+    const uint32_t pass = prompt_last_g_ != g ? ++prompt_pass_[g] : prompt_pass_[g];
+    prompt_last_g_ = g;
     for (auto id : ids) {
       const auto k = key(g, id);
-      prompt_heat_[k] = demand_weight + (prompt_heat_[k] >> std::min(31u, pass - last_pass_[k]));
+      const uint32_t prev = last_pass_[k] == pass ? prompt_heat_[k]
+                          : (prompt_heat_[k] >> std::min(31u, pass - last_pass_[k]));
+      prompt_heat_[k] = uint32_t(std::min<uint64_t>(UINT32_MAX, uint64_t(prev) + demand_weight));
       last_pass_[k] = pass;
     }
   }
@@ -3923,6 +3947,7 @@ void DgCore::seed_prompt() {
   prompt_pass_.clear();
   last_pass_.clear();
   prompt_heat_.clear();
+  prompt_last_g_ = kNone;
 }
 
 // ss_dg_round (dg_core.hpp, docs/design.md §3.10). Every move is synchronous: its copy and its stream synced before the
@@ -4420,6 +4445,7 @@ void DgCore::reset_open() {
     // landings (drained: landed or in their file, no copy reads a landing block): back to their files, no copy
     for (uint32_t l = 0; l < c_.landing_blocks; ++l)
       if (land_owner_[l] != kNone) unland(land_owner_[l]);
+    last_res_g_ = kNone;
     // Coming keys fetched from their file have no source block: their persistent slot is their only copy now (they
     // were drained), so they take part as device keys; clean copies are dropped (the open holds none).
     const size_t P = c_.persistent_slots, N = P + c_.blocks, stage = N, file = N + 1;
