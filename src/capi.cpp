@@ -1049,6 +1049,9 @@ ss_status ss_dg_prefetch_landings(ss_ctx* c, int g, const int32_t* ids, int n) {
 ss_status ss_dg_make_resident(ss_ctx* c, int g, const int32_t* ids, int n) {
   return ctx_guard(c, [&] { dg_ctx(c, "ss_dg_make_resident").make_resident(g, ids, n); });
 }
+ss_status ss_dg_make_resident_weighted(ss_ctx* c, int g, const int32_t* ids, const uint32_t* weights, int n) {
+  return ctx_guard(c, [&] { dg_ctx(c, "ss_dg_make_resident_weighted").make_resident_weighted(g, ids, weights, n); });
+}
 void ss_dg_round_defaults_sized(ss_dg_round_params* p, uint32_t size) { sized_defaults(p, size, round_defaults); }
 ss_status ss_dg_round_sized(ss_ctx* c, const ss_dg_round_params* p, ss_dg_round_result* out, uint32_t size) {
   return ctx_guard(c, [&] {
@@ -1112,6 +1115,15 @@ ss_status ss_dg_seed_order(ss_ctx* c, ss_dg_unit* out, uint32_t cap, uint32_t* t
     need(total != nullptr && (cap == 0 || out != nullptr), "ss_dg_seed_order: bad arguments");
     *total = dg_ctx(c, "ss_dg_seed_order").residency(out, cap, true);
   });
+}
+ss_status ss_dg_seed_order_counts(ss_ctx* c, ss_dg_unit* out, uint64_t* counts_out, uint32_t cap, uint32_t* total) {
+  return ctx_guard(c, [&] {
+    need(total != nullptr && (cap == 0 || out != nullptr), "ss_dg_seed_order_counts: bad arguments");
+    *total = dg_ctx(c, "ss_dg_seed_order_counts").residency(out, cap, true, counts_out);
+  });
+}
+ss_status ss_dg_set_epoch_scale(ss_ctx* c, uint32_t scale) {
+  return ctx_guard(c, [&] { dg_ctx(c, "ss_dg_set_epoch_scale").set_epoch_scale(scale); });
 }
 ss_status ss_dg_set_sched(ss_ctx* c, uint32_t wb_defer, uint32_t flush_ready) {
   return ctx_guard(c, [&] { dg_ctx(c, "ss_dg_set_sched").set_sched(wb_defer, flush_ready); });

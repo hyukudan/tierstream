@@ -63,6 +63,8 @@ ss_status ts_dg_enqueue_end(ss_ctx* c, void* stream) { return ss_dg_enqueue_end(
 ss_status ts_dg_keep(ss_ctx* c, int g, const int32_t* ids, int n) { return ss_dg_keep(c, g, ids, n); }
 ss_status ts_dg_residency(ss_ctx* c, ss_dg_unit* out, uint32_t cap, uint32_t* total) { return ss_dg_residency(c, out, cap, total); }
 ss_status ts_dg_seed_order(ss_ctx* c, ss_dg_unit* out, uint32_t cap, uint32_t* total) { return ss_dg_seed_order(c, out, cap, total); }
+ss_status ts_dg_seed_order_counts(ss_ctx* c, ss_dg_unit* out, uint64_t* counts_out, uint32_t cap, uint32_t* total) { return ss_dg_seed_order_counts(c, out, counts_out, cap, total); }
+ss_status ts_dg_set_epoch_scale(ss_ctx* c, uint32_t scale) { return ss_dg_set_epoch_scale(c, scale); }
 ss_status ts_dg_set_sched(ss_ctx* c, uint32_t wb_defer, uint32_t flush_ready) { return ss_dg_set_sched(c, wb_defer, flush_ready); }
 ss_status ts_dg_set_budgets(ss_ctx* c, uint32_t spare_target, uint32_t prefetch_per_layer, uint32_t prefetch_per_token) { return ss_dg_set_budgets(c, spare_target, prefetch_per_layer, prefetch_per_token); }
 ss_status ts_dg_capture_bind(ss_ctx* c, ss_dg_capture_sink* sink, uint32_t size, void* user) { return ss_dg_capture_bind(c, sink, size, user); }
@@ -114,6 +116,7 @@ ss_status ts_budget_ledger_stats(const ss_budget_ledger* l, ss_budget_stats* out
 ss_status ts_budget_ledger_observe(ss_budget_ledger* l, const char* stage, uint64_t device_used_bytes, uint64_t host_used_bytes) { return ss_budget_ledger_observe(l, stage, device_used_bytes, host_used_bytes); }
 int ts_budget_ledger_within_caps(const ss_budget_ledger* l) { return ss_budget_ledger_within_caps(l); }
 ss_status ts_dg_make_resident(ss_ctx* c, int g, const int32_t* ids, int n) { return ss_dg_make_resident(c, g, ids, n); }
+ss_status ts_dg_make_resident_weighted(ss_ctx* c, int g, const int32_t* ids, const uint32_t* weights, int n) { return ss_dg_make_resident_weighted(c, g, ids, weights, n); }
 ss_status ts_dg_prefetch_landings(ss_ctx* c, int g, const int32_t* ids, int n) { return ss_dg_prefetch_landings(c, g, ids, n); }
 ss_status ts_dg_prune_landings(ss_ctx* c, int g, const int32_t* keep, int n) { return ss_dg_prune_landings(c, g, keep, n); }
 ss_status ts_dg_borrow_arena_tail(ss_ctx* c, uint64_t min_bytes, void** ptr, uint64_t* bytes, uint32_t* slots) { return ss_dg_borrow_arena_tail(c, min_bytes, ptr, bytes, slots); }

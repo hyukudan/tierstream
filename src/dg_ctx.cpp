@@ -818,15 +818,24 @@ class DeviceDgCtx final : public DgCtx {
     fold();
   }
 
-  uint32_t residency(ss_dg_unit* out, uint32_t cap, bool seed) override {
+  uint32_t residency(ss_dg_unit* out, uint32_t cap, bool seed, uint64_t* counts_out) override {
     require(!in_token_, SS_E_INVALID, "ss_dg_residency: between tokens only");
-    const std::vector<uint32_t> keys = seed ? core_->seed_order() : core_->residency();
+    std::vector<uint64_t> counts;
+    const std::vector<uint32_t> keys =
+        seed ? core_->seed_order_with_counts(counts_out ? &counts : nullptr) : core_->residency();
     const uint32_t n = uint32_t(std::min<size_t>(keys.size(), cap));
     for (uint32_t i = 0; i < n; ++i) {
       const uint32_t g = core_->gated_of(keys[i]);
       out[i] = ss_dg_unit{int32_t(g), int32_t(keys[i] - core_->key(g, 0))};
+      if (counts_out) counts_out[i] = seed ? counts[i] : 0;
     }
     return uint32_t(keys.size());
+  }
+
+  void set_epoch_scale(uint32_t scale) override {
+    require(!in_token_, SS_E_INVALID, "ss_dg_set_epoch_scale: between tokens only");
+    require(!poisoned_, SS_E_BACKEND, "ss_dg_set_epoch_scale: poisoned context");
+    core_->set_epoch_scale(scale);
   }
 
   void set_sched(uint32_t wb_defer, uint32_t flush_ready) override {
@@ -1057,11 +1066,16 @@ class DeviceDgCtx final : public DgCtx {
   }
 
   void make_resident(int g, const int32_t* ids, int n) override {
+    make_resident_weighted(g, ids, nullptr, n);
+  }
+
+  void make_resident_weighted(int g, const int32_t* ids, const uint32_t* weights, int n) override {
     require(!in_token_, SS_E_INVALID, "ss_dg_make_resident: between tokens only");
     require(!poisoned_, SS_E_BACKEND, "ss_dg_make_resident: poisoned context");
     require(g >= 0 && uint32_t(g) < x_.gated.size(), SS_E_INVALID, "ss_dg_make_resident: gated layer out of range");
     require(n >= 0 && (n == 0 || ids), SS_E_INVALID, "ss_dg_make_resident: bad arguments");
-    std::vector<uint32_t> units, keys;
+    std::vector<uint32_t> units, keys, wvec;
+    if (weights && n > 0) wvec.reserve(size_t(n));
     std::vector<uint8_t> seen(core_->units(uint32_t(g)), 0);
     for (int i = 0; i < n; ++i) {
       require(ids[i] >= 0 && uint32_t(ids[i]) < core_->units(uint32_t(g)), SS_E_INVALID,
@@ -1070,6 +1084,7 @@ class DeviceDgCtx final : public DgCtx {
       seen[size_t(ids[i])] = 1;
       units.push_back(uint32_t(ids[i]));
       keys.push_back(core_->key(uint32_t(g), uint32_t(ids[i])));
+      if (weights) wvec.push_back(weights[i]);
     }
     // the same state rules as ss_dg_set_policy / ss_dg_reset_open: the device and the service handed the core back
     require(!device_busy_ && dg_load_acquire(m_.done) == seq_ && dg_load_acquire(m_.began) == seq_, SS_E_BACKEND,
@@ -1085,7 +1100,7 @@ class DeviceDgCtx final : public DgCtx {
     // every keep is protected during the call, g's current one included: a failed call leaves it, and its units, as
     // they were
     try {
-      core_->make_resident(uint32_t(g), units, steps_.protect());  // a capacity refusal changes nothing
+      core_->make_resident(uint32_t(g), units, steps_.protect(), weights ? &wvec : nullptr);  // a capacity refusal changes nothing
     } catch (...) {
       // a read failure (SS_E_IO) leaves the cache consistent (the units moved so far stay); a device failure leaves
       // the core poisoned: so is the context

@@ -703,6 +703,15 @@ SS_API ss_status ss_dg_residency(ss_ctx* c, ss_dg_unit* out, uint32_t cap, uint3
 /* As residency, but for restart only. Three-tier includes demand-ranked file and host keys up to both tiers. */
 #define SS_DG_SEED_ORDER 1
 SS_API ss_status ss_dg_seed_order(ss_ctx* c, ss_dg_unit* out, uint32_t cap, uint32_t* total);
+/* As ss_dg_seed_order, also writing each unit's effective/decayed frequency count into counts_out (if non-NULL). */
+#define SS_DG_SEED_ORDER_COUNTS 1
+SS_API ss_status ss_dg_seed_order_counts(ss_ctx* c, ss_dg_unit* out, uint64_t* counts_out, uint32_t cap,
+                                         uint32_t* total);
+/* Between tokens: override the scored decay epoch scale multiplier (0 = auto: 1 for whole-model tokens, gated() for
+ * layer tokens). Per-layer callers (1 layer per begin_token without set_layer_token) set scale = gated() so decode
+ * heat uses model-token half-lives instead of decaying gated()x too fast. */
+#define SS_DG_SET_EPOCH_SCALE 1
+SS_API ss_status ss_dg_set_epoch_scale(ss_ctx* c, uint32_t scale);
 SS_API ss_status ss_dg_set_sched(ss_ctx* c, uint32_t wb_defer, uint32_t flush_ready);
 SS_API ss_status ss_dg_set_budgets(ss_ctx* c, uint32_t spare_target, uint32_t prefetch_per_layer,
                                    uint32_t prefetch_per_token);
@@ -1452,6 +1461,10 @@ SS_API int ss_budget_ledger_within_caps(const ss_budget_ledger* l);
    only after its kernels completed (wait for their event): a released set's slots may be reused by the next call. */
 #define SS_DG_MAKE_RESIDENT 1
 SS_API ss_status ss_dg_make_resident(ss_ctx* c, int g, const int32_t* ids, int n);
+/* As ss_dg_make_resident, with per-id row-count weights for prompt_heat_ (weights == NULL is equivalent to weight 1).
+ * Weights are capped safely against uint32_t overflow. */
+#define SS_DG_MAKE_RESIDENT_WEIGHTED 1
+SS_API ss_status ss_dg_make_resident_weighted(ss_ctx* c, int g, const int32_t* ids, const uint32_t* weights, int n);
 
 /* Between tokens, enqueue file units of gated layer g in free pinned landing blocks. No device changes or
  * wait for I/O. Best effort: duplicates, non-file homes and excess ids are skipped (disabled pool: no-op).
