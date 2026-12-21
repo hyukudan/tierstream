@@ -283,13 +283,53 @@ class DeviceTransport final : public DgTransport {
   double dma_first_ms(uint32_t g) const { return g < dma_first_ms_.size() ? dma_first_ms_[g] : -1; }
   double wb_left_ms(uint32_t g) const { return g < wb_left_ms_.size() ? wb_left_ms_[g] : -1; }
   void h2d(Stream s, int32_t slot, int32_t block) override {
-    for (size_t p = 0; p < x_.part_bytes.size(); ++p)
+    const size_t n = x_.part_bytes.size();
+#if !defined(TS_DG_HIP) && defined(CUDART_VERSION) && CUDART_VERSION >= 13000
+    if (n > 1 && n <= kDgMaxParts) {
+      void* dsts[kDgMaxParts];
+      const void* srcs[kDgMaxParts];
+      size_t sizes[kDgMaxParts];
+      char* hb = host_block(block);
+      for (size_t p = 0; p < n; ++p) {
+        dsts[p] = at(arena_[p], uint64_t(slot) * x_.part_bytes[p]);
+        srcs[p] = at(hb, x_.part_offset[p]);
+        sizes[p] = size_t(x_.part_bytes[p]);
+      }
+      cudaMemcpyAttributes attr{};
+      attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
+      size_t attr_idx = 0;
+      const cudaError_t err = cudaMemcpyBatchAsync(dsts, srcs, sizes, n, &attr, &attr_idx, 1, s_[s]);
+      if (err == cudaSuccess) return;
+      cudaGetLastError();
+    }
+#endif
+    for (size_t p = 0; p < n; ++p)
       ck(cudaMemcpyAsync(at(arena_[p], uint64_t(slot) * x_.part_bytes[p]), at(host_block(block), x_.part_offset[p]),
                          size_t(x_.part_bytes[p]), cudaMemcpyHostToDevice, s_[s]),
          "cudaMemcpyAsync (fetch)");
   }
   void d2h(int32_t slot, int32_t block) override {
-    for (size_t p = 0; p < x_.part_bytes.size(); ++p)
+    const size_t n = x_.part_bytes.size();
+#if !defined(TS_DG_HIP) && defined(CUDART_VERSION) && CUDART_VERSION >= 13000
+    if (n > 1 && n <= kDgMaxParts) {
+      void* dsts[kDgMaxParts];
+      const void* srcs[kDgMaxParts];
+      size_t sizes[kDgMaxParts];
+      char* hb = host_block(block);
+      for (size_t p = 0; p < n; ++p) {
+        dsts[p] = at(hb, x_.part_offset[p]);
+        srcs[p] = at(arena_[p], uint64_t(slot) * x_.part_bytes[p]);
+        sizes[p] = size_t(x_.part_bytes[p]);
+      }
+      cudaMemcpyAttributes attr{};
+      attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
+      size_t attr_idx = 0;
+      const cudaError_t err = cudaMemcpyBatchAsync(dsts, srcs, sizes, n, &attr, &attr_idx, 1, s_[kD2h]);
+      if (err == cudaSuccess) return;
+      cudaGetLastError();
+    }
+#endif
+    for (size_t p = 0; p < n; ++p)
       ck(cudaMemcpyAsync(at(host_block(block), x_.part_offset[p]), at(arena_[p], uint64_t(slot) * x_.part_bytes[p]),
                          size_t(x_.part_bytes[p]), cudaMemcpyDeviceToHost, s_[kD2h]),
          "cudaMemcpyAsync (write-back)");
@@ -2554,14 +2594,54 @@ class DeviceDgCtx final : public DgCtx {
       load = dg_load_pipeline(d_, units, ring.buffers, x_.load_buffer_bytes, x_.load_readers,
           o_.direct_io != 0, o_.verify_hash != 0,
           [&](size_t i) {
-            ck(cudaSetDevice(device_), "startup reader device");
+            thread_local int bound_dev = -1;
+            if (bound_dev != device_) {
+              ck(cudaSetDevice(device_), "startup reader device");
+              bound_dev = device_;
+            }
             ck(cudaEventSynchronize(ring.events[i]), "startup buffer reuse");
           },
           [&](size_t i, const std::vector<DgLoadCopy>& copies) {
-            for (const auto& cpy : copies) {
-              ck(cudaMemcpyAsync(at(arena_[cpy.part], uint64_t(cpy.slot)*cpy.bytes), cpy.data,
-                                 size_t(cpy.bytes), cudaMemcpyHostToDevice, ring.stream), "startup H2D");
-              pipeline_h2d_bytes += cpy.bytes;
+            if (!copies.empty()) {
+#if !defined(TS_DG_HIP) && defined(CUDART_VERSION) && CUDART_VERSION >= 13000
+              if (copies.size() > 1) {
+                std::vector<void*> dsts;
+                std::vector<const void*> srcs;
+                std::vector<size_t> sizes;
+                dsts.reserve(copies.size());
+                srcs.reserve(copies.size());
+                sizes.reserve(copies.size());
+                for (const auto& cpy : copies) {
+                  dsts.push_back(at(arena_[cpy.part], uint64_t(cpy.slot) * cpy.bytes));
+                  srcs.push_back(cpy.data);
+                  sizes.push_back(size_t(cpy.bytes));
+                  pipeline_h2d_bytes += cpy.bytes;
+                }
+                cudaMemcpyAttributes attr{};
+                attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
+                size_t attr_idx = 0;
+                const cudaError_t err = cudaMemcpyBatchAsync(
+                    dsts.data(), srcs.data(), sizes.data(), copies.size(),
+                    &attr, &attr_idx, 1, ring.stream);
+                if (err != cudaSuccess) {
+                  cudaGetLastError();
+                  for (size_t k = 0; k < copies.size(); ++k)
+                    ck(cudaMemcpyAsync(dsts[k], srcs[k], sizes[k], cudaMemcpyHostToDevice, ring.stream),
+                       "startup H2D");
+                }
+              } else {
+                const auto& cpy = copies[0];
+                ck(cudaMemcpyAsync(at(arena_[cpy.part], uint64_t(cpy.slot) * cpy.bytes), cpy.data,
+                                   size_t(cpy.bytes), cudaMemcpyHostToDevice, ring.stream), "startup H2D");
+                pipeline_h2d_bytes += cpy.bytes;
+              }
+#else
+              for (const auto& cpy : copies) {
+                ck(cudaMemcpyAsync(at(arena_[cpy.part], uint64_t(cpy.slot)*cpy.bytes), cpy.data,
+                                   size_t(cpy.bytes), cudaMemcpyHostToDevice, ring.stream), "startup H2D");
+                pipeline_h2d_bytes += cpy.bytes;
+              }
+#endif
             }
             ck(cudaEventRecord(ring.events[i], ring.stream), "startup buffer event");
           }, &files_, block_alloc_.get());
