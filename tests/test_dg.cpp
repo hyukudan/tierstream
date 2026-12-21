@@ -4453,9 +4453,9 @@ TEST(dg_three_tier_reads_end_out_of_order) {
     CHECK(core.fetch(0, 6, false));  // key 6, held
     CHECK(core.fetch(0, 7, false));  // key 7, landed
     CHECK_EQ(core.reads_in_flight(), 4u);
-    core.poll_reads();  // the public entry ends the demand reads (5, 6, 7), not the prefetch
+    core.poll_reads();  // the public entry ends the demand reads in completion order (5, 7, then held 6), not the prefetch
     CHECK_EQ(core.reads_in_flight(), 1u);
-    CHECK(r.t.ended() == (std::vector<uint32_t>{5, 6, 7}));
+    CHECK(r.t.ended() == (std::vector<uint32_t>{5, 7, 6}));
     core.check();
     r.finish();
     OooRig f({25});

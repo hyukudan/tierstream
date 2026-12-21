@@ -466,7 +466,43 @@ void DgCore::end_reads(const std::function<bool(const Pending&)>& pick, const st
   std::exception_ptr first;
   bool device_failed = false;  // a failed copy: the later records are ended and undone, nothing more is enqueued
   bool pf = false;
+  bool dem = false;
   for (size_t i = 0; i < ending.size(); ++i) {
+    if (!first && !device_failed && ending.size() - i > 1) {
+      size_t ready = ending.size();
+      for (size_t j = i; j < ending.size(); ++j) {
+        if (t_->read_unit_done(ending[j].handle)) {
+          ready = j;
+          break;
+        }
+      }
+      if (ready == ending.size()) {
+        // Launch any already-enqueued H2D copies before blocking on NVMe.
+        if (dem) {
+          t_->flush(DgTransport::kDem);
+          dem = false;
+        }
+        try {
+          while (ready == ending.size()) {
+            const bool done_i = t_->wait_slice(ending[i].handle);
+            if (poll && c_.landing_blocks && !done_i) poll();
+            if (done_i) {
+              ready = i;
+              break;
+            }
+            for (size_t j = i + 1; j < ending.size(); ++j) {
+              if (t_->read_unit_done(ending[j].handle)) {
+                ready = j;
+                break;
+              }
+            }
+          }
+        } catch (...) {
+          first = std::current_exception();
+        }
+      }
+      if (ready < ending.size() && ready != i) std::swap(ending[i], ending[ready]);
+    }
     const Pending p = ending[i];
     if (p.entry != entries_) {  // ended in a later call than its fetch's (it overlapped that call's caller)
       ++st_.disk_carried;
@@ -503,7 +539,8 @@ void DgCore::end_reads(const std::function<bool(const Pending&)>& pick, const st
     st_.disk_read_bytes += unit_bytes_;
     try {
       finish_pending(p);
-      pf = pf || p.prefetch;
+      if (p.prefetch) pf = true;
+      else dem = true;
     } catch (...) {
       if (!first) first = std::current_exception();
       device_failed = true;  // (this record stays fetched, as a synchronous fetch whose copy failed)
@@ -753,6 +790,7 @@ void DgCore::prefetch_landings(int g, const int32_t* ids, int n) {
     require(ids[i] >= 0 && uint32_t(ids[i]) < units(uint32_t(g)), SS_E_INVALID,
             "ss_dg_prefetch_landings: id out of range");
   if (!c_.landing_blocks) return;
+  if (n > 0) reclaim_lands();
   // Explicit batches may queue behind active hints. Block ownership bounds the backlog.
   for (int i = 0; i < n; ++i) {
     const auto k = key(uint32_t(g), uint32_t(ids[i]));
@@ -2237,6 +2275,7 @@ void DgCore::serve_prediction_impl(uint32_t g_next, const uint32_t* pred, uint32
 
 void DgCore::end_token(const std::vector<uint32_t>& keep, uint32_t rows) {
   require(rows > 0, SS_E_INVALID, "device-gated: boundary rows must be positive");
+  last_rows_ = rows;
   drain_pending();  // drain point: the end of the token (before its streams are synchronized; victims are chosen
                     // below with no read in flight)
   // every copy and table write of the token has landed before anything is invalidated
@@ -3133,7 +3172,7 @@ void DgCore::commit_admit(const ts_dg_unit* ids, unsigned n, const std::vector<u
   // 2. Admit accepted spec_coming_ units in-place (zero extra copies!) and revert rejected ones
   //    in-place (zero evictions, zero writebacks!).
   // 3. Refill spare_target asynchronously via the normal dg_wb_defer path (zero sync stalls!).
-  const uint32_t weight = win_w_.empty() ? 3500 : demand_weight;
+  const uint32_t weight = last_rows_ > 1 && win_w_.empty() ? 3500 : demand_weight;
   for (uint32_t k : accepted) {
     Entry& x = e_[k];
     const bool ghost = x.dropped_epoch && epoch_ - x.dropped_epoch <= frequency_interval_ / 4;
@@ -3173,21 +3212,6 @@ void DgCore::commit_admit(const ts_dg_unit* ids, unsigned n, const std::vector<u
     }
     spec_coming_.clear();
   }
-  // Preserve RAM residency heat for rejected misses already homed in Host RAM
-  // so subsequent prefill does not evict them back to NVMe disk; VRAM admission
-  // remains strictly accepted-only (rejected spec_coming_ units were reverted above).
-  for (uint32_t k = 0; k < keys_; ++k) {
-    if (!candidates_[k] || seen[k]) continue;
-    Entry& x = e_[k];
-    if (x.home == Home::Host && x.cold_index == kNone) {
-      x.heat = uint32_t(std::min<uint64_t>(UINT32_MAX - demand_weight,
-          uint64_t(decayed(x, x.heat, 512)) + weight));
-      x.fast_heat = uint32_t(std::min<uint64_t>(UINT32_MAX - demand_weight,
-          uint64_t(decayed(x, x.fast_heat, 24)) + weight));
-      x.score_epoch = epoch_;
-    }
-  }
-
   // Landing-prefetch fallback: if an accepted unit was served from a prefetched
   // landing block (bypassed to bank during the token), promote it from cached_lands_.
   if (!cached_lands_.empty()) {
@@ -3408,7 +3432,9 @@ DgCore::ResidentResult DgCore::place_units(uint32_t g, const std::vector<uint32_
   }
 
   // Consume surviving sources before fallback file reads can overwrite staging.
+  // For non-spec calls, submit File reads before Host/Landed H2Ds so disk latency overlaps H2D copies.
   std::unordered_map<uint32_t, int32_t> bank, host;
+  std::vector<uint32_t> dispatch;
   if (spec) {
     for (size_t i = 0; i < cached_banks_.size(); ++i)
       if (cached_banks_[i] != kNone) bank[cached_banks_[i]] = int32_t(bank_first_ + i);
@@ -3417,7 +3443,11 @@ DgCore::ResidentResult DgCore::place_units(uint32_t g, const std::vector<uint32_
     for (size_t i = 0; i < cached_lands_.size(); ++i)
       if (cached_lands_[i] != kNone) host[cached_lands_[i]] = land_block(int32_t(i));
     std::stable_partition(in.begin(), in.end(), [&](uint32_t k) { return bank.count(k) || host.count(k); });
+  } else if (c_.disk_tier && in.size() > 1) {
+    dispatch = in;
+    std::stable_partition(dispatch.begin(), dispatch.end(), [&](uint32_t k) { return e_[k].home == Home::File; });
   }
+  const std::vector<uint32_t>& work = dispatch.empty() ? in : dispatch;
   auto eligible = [&](uint32_t k) {
     const Entry& x = e_[k];
     return x.home == Home::Device && !x.wb_pending && !want[k] && !other[k] &&
@@ -3493,9 +3523,11 @@ DgCore::ResidentResult DgCore::place_units(uint32_t g, const std::vector<uint32_
     }
     ++r.copied;
   };
+  bool dem_unflushed = false;
   auto transfer = [&](uint32_t k, int32_t slot, int32_t src) {  // the copy and the entry, or nothing owned changes
     try {
       copy_in(DgTransport::kDem, k, slot, src);
+      dem_unflushed = true;
     } catch (...) {
       set_entry(k, -1);
       free_slots_.push_back(slot);
@@ -3503,6 +3535,7 @@ DgCore::ResidentResult DgCore::place_units(uint32_t g, const std::vector<uint32_
     }
   };
   auto flush_dem = [&] {
+    dem_unflushed = false;
     t_->sync(DgTransport::kDem);
     free_blocks_.insert(free_blocks_.end(), released.begin(), released.end());
     released.clear();
@@ -3525,6 +3558,10 @@ DgCore::ResidentResult DgCore::place_units(uint32_t g, const std::vector<uint32_
   auto end_read = [&](size_t i) {
     const Read rd = reads[i];
     reads.erase(reads.begin() + std::ptrdiff_t(i));
+    if (dem_unflushed && !t_->read_unit_done(rd.handle)) {
+      t_->flush(DgTransport::kDem);
+      dem_unflushed = false;
+    }
     const auto ta = std::chrono::steady_clock::now();
     try {
       t_->read_unit_end(rd.handle);
@@ -3543,6 +3580,32 @@ DgCore::ResidentResult DgCore::place_units(uint32_t g, const std::vector<uint32_
     void*& ev = stage_ev_[uint32_t(rd.stage) - c_.blocks];  // the staging buffer is reusable once this copy landed
     if (!ev) ev = event();
     t_->record(ev, DgTransport::kDem);
+  };
+  // Complete whichever in-flight read finishes first to avoid head-of-line blocking behind the slowest NVMe read.
+  auto end_next_ready = [&] {
+    for (size_t j = 0; j < reads.size(); ++j) {
+      if (t_->read_unit_done(reads[j].handle)) {
+        end_read(j);
+        return;
+      }
+    }
+    if (dem_unflushed) {
+      t_->flush(DgTransport::kDem);
+      dem_unflushed = false;
+    }
+    while (reads.size() > 1) {
+      if (t_->wait_slice(reads[0].handle)) {
+        end_read(0);
+        return;
+      }
+      for (size_t j = 1; j < reads.size(); ++j) {
+        if (t_->read_unit_done(reads[j].handle)) {
+          end_read(j);
+          return;
+        }
+      }
+    }
+    end_read(0);
   };
   auto account = [&] {
     st_.resident_units += r.copied;
@@ -3610,7 +3673,7 @@ DgCore::ResidentResult DgCore::place_units(uint32_t g, const std::vector<uint32_
       if (!wb.empty()) flush_d2h();
       if (free_slots_.empty() && !pending_slots.empty()) release_slot();
       require(!free_slots_.empty(), SS_E_BACKEND, "ss_dg_make_resident: no slot for a unit");
-      const uint32_t k = in[next];
+      const uint32_t k = work[next];
       Entry& x = e_[k];
       if (x.home == Home::Landing) join_landing(x.landing_index);
       if (x.landing_error) {
@@ -3650,6 +3713,7 @@ DgCore::ResidentResult DgCore::place_units(uint32_t g, const std::vector<uint32_
           try {
             t_->d2d(bank.at(k), slot);
             write_entry(DgTransport::kDem, k, slot);
+            dem_unflushed = true;
           } catch (...) {
             free_slots_.push_back(slot);
             throw;
@@ -3670,7 +3734,7 @@ DgCore::ResidentResult DgCore::place_units(uint32_t g, const std::vector<uint32_
             if (t_->read_unit_done(reads[j].handle)) end_read(j);
             else ++j;
           }
-        if (reads.size() >= depth) end_read(0);
+        if (reads.size() >= depth) end_next_ready();
         const uint32_t i = stage_next_;
         stage_next_ = (i + 1) % c_.disk_staging;
         if (spec && cached_stages_[i] != kNone) {
@@ -3701,12 +3765,20 @@ DgCore::ResidentResult DgCore::place_units(uint32_t g, const std::vector<uint32_
         throw;
       }
     }
-    while (!reads.empty()) end_read(0);
+    while (!reads.empty()) end_next_ready();
     flush_d2h();
     flush_dem();
     if (c_.prefill_ring && c_.prefill_promote_max)
       promote_prompt(g, ids, want, other, r);
-    upload();  // (syncs kDem) every changed entry, the victims' -1 included
+    if (table_dirty_) {
+      upload();  // (syncs kDem) every changed entry, the victims' -1 included
+    } else {
+      if (range_uploads_ && !uploaded_valid_) {
+        uploaded_ = table_;
+        uploaded_valid_ = true;
+      }
+      clear_marks();
+    }
   } catch (...) {
     // reads not ended give their slots back (their keys never changed home); the units moved so far stay
     for (const Read& rd : reads) {
@@ -3723,7 +3795,15 @@ DgCore::ResidentResult DgCore::place_units(uint32_t g, const std::vector<uint32_
       try {
         flush_d2h();
         flush_dem();
-        upload();
+        if (table_dirty_) {
+          upload();
+        } else {
+          if (range_uploads_ && !uploaded_valid_) {
+            uploaded_ = table_;
+            uploaded_valid_ = true;
+          }
+          clear_marks();
+        }
         ok = true;
       } catch (...) {
       }
