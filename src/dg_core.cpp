@@ -347,12 +347,31 @@ int32_t DgCore::keep_block() {
 // follows is on that buffer's own last copy (recorded when its record was ended): no other read in flight holds the
 // buffer or that event, so the others stay in flight.
 int32_t DgCore::take_stage() {
-  const uint32_t i = stage_next_;
-  stage_next_ = (i + 1) % c_.disk_staging;
-  const int32_t block = int32_t(c_.blocks + i);
+  uint32_t chosen = stage_next_;
+  if (c_.disk_staging > 1 && mut_ != kStageNoWait) {
+    auto is_busy = [this](int32_t b) {
+      for (const Pending& p : pending_)
+        if (p.stage == b) return true;
+      return false;
+    };
+    uint32_t free_unready = c_.disk_staging;
+    for (uint32_t off = 0; off < c_.disk_staging; ++off) {
+      const uint32_t i = (stage_next_ + off) % c_.disk_staging;
+      if (is_busy(int32_t(c_.blocks + i))) continue;
+      if (!stage_ev_[i] || t_->done(stage_ev_[i])) {
+        chosen = i;
+        free_unready = c_.disk_staging;
+        break;
+      }
+      if (free_unready == c_.disk_staging) free_unready = i;
+    }
+    if (free_unready < c_.disk_staging) chosen = free_unready;
+  }
+  stage_next_ = (chosen + 1) % c_.disk_staging;
+  const int32_t block = int32_t(c_.blocks + chosen);
   drain_through([block](const Pending& p) { return p.stage == block; });
-  if (stage_ev_[i] && !t_->done(stage_ev_[i]) && mut_ != kStageNoWait) {
-    t_->event_sync(stage_ev_[i]);
+  if (stage_ev_[chosen] && !t_->done(stage_ev_[chosen]) && mut_ != kStageNoWait) {
+    t_->event_sync(stage_ev_[chosen]);
     ++st_.disk_stage_waits;
   }
   return block;
@@ -379,7 +398,7 @@ void DgCore::copy_in(DgTransport::Stream s, uint32_t k, int32_t slot, int32_t sr
   }
 }
 
-void DgCore::finish_pending(const Pending& p) {
+DgTransport::Stream DgCore::finish_pending(const Pending& p) {
   Entry& x = e_[p.key];
   const auto lane = p.prefetch ? p.s : t_->demand_stream();
   copy_in(lane, p.key, p.slot, p.stage);
@@ -394,6 +413,7 @@ void DgCore::finish_pending(const Pending& p) {
     t_->record(x.pf_done, p.s);
     if (mut_ == kEarlyEventRecycle) event_pool_.push_back(x.pf_done);
   }
+  return lane;
 }
 
 // A read that failed: the key goes back to its file, its slot to where it came from (a bank slot stays used for the
@@ -467,6 +487,7 @@ void DgCore::end_reads(const std::function<bool(const Pending&)>& pick, const st
   bool device_failed = false;  // a failed copy: the later records are ended and undone, nothing more is enqueued
   bool pf = false;
   bool dem = false;
+  bool dem_b = false;
   for (size_t i = 0; i < ending.size(); ++i) {
     if (!first && !device_failed && ending.size() - i > 1) {
       size_t ready = ending.size();
@@ -481,6 +502,10 @@ void DgCore::end_reads(const std::function<bool(const Pending&)>& pick, const st
         if (dem) {
           t_->flush(DgTransport::kDem);
           dem = false;
+        }
+        if (dem_b) {
+          t_->flush(DgTransport::kDemB);
+          dem_b = false;
         }
         try {
           while (ready == ending.size()) {
@@ -538,8 +563,9 @@ void DgCore::end_reads(const std::function<bool(const Pending&)>& pick, const st
     ++st_.disk_reads;
     st_.disk_read_bytes += unit_bytes_;
     try {
-      finish_pending(p);
+      const DgTransport::Stream lane = finish_pending(p);
       if (p.prefetch) pf = true;
+      else if (lane == DgTransport::kDemB) dem_b = true;
       else dem = true;
     } catch (...) {
       if (!first) first = std::current_exception();
@@ -2821,7 +2847,13 @@ DgCore::ScoreCand DgCore::score_candidate(uint32_t g, uint32_t u, uint64_t D, co
   // Hotpin uses demand equivalents in Q16, with a 45:35 slow/fast mix
   // inside frequency() and 20% for conditional transition probability.
   if (hotpin()) {
-    cd.s = 80ull * frequency(cd.key) * 65536 / demand_weight;
+    uint32_t freq = frequency(cd.key);
+    if (!prompt_heat_.empty()) {
+      const uint32_t age = prompt_pass_[g] - last_pass_[cd.key];
+      const uint32_t hint = prompt_heat_[cd.key] >> std::min(31u, age);
+      freq = std::max(freq, hint);
+    }
+    cd.s = 80ull * freq * 65536 / demand_weight;
     if (l.cur.empty() || (cutoff && !cand_less(cd, *cutoff))) return cd;
     uint64_t sum = 0;
     for (uint32_t r : l.cur)
@@ -3178,14 +3210,14 @@ void DgCore::commit_admit(const ts_dg_unit* ids, unsigned n, const std::vector<u
     const bool ghost = x.dropped_epoch && epoch_ - x.dropped_epoch <= frequency_interval_ / 4;
     x.dropped_epoch = 0;
     x.hits = x.demand_epoch && epoch_ - x.demand_epoch <= frequency_interval_ / 4 ? 2 : 1;
+    uint64_t h = decayed(x, x.heat, 512);
+    uint64_t fh = decayed(x, x.fast_heat, 24);
     if (ghost) {
-      x.heat = decayed(x, x.heat, 512) + demand_weight;
-      x.fast_heat = decayed(x, x.fast_heat, 24) + demand_weight;
+      h += demand_weight;
+      fh += demand_weight;
     }
-    x.heat = uint32_t(std::min<uint64_t>(UINT32_MAX - demand_weight,
-        uint64_t(decayed(x, x.heat, 512)) + weight));
-    x.fast_heat = uint32_t(std::min<uint64_t>(UINT32_MAX - demand_weight,
-        uint64_t(decayed(x, x.fast_heat, 24)) + weight));
+    x.heat = uint32_t(std::min<uint64_t>(UINT32_MAX - demand_weight, h + weight));
+    x.fast_heat = uint32_t(std::min<uint64_t>(UINT32_MAX - demand_weight, fh + weight));
     x.score_epoch = epoch_;
     x.demand_epoch = epoch_;
   }
@@ -3735,7 +3767,32 @@ DgCore::ResidentResult DgCore::place_units(uint32_t g, const std::vector<uint32_
             else ++j;
           }
         if (reads.size() >= depth) end_next_ready();
-        const uint32_t i = stage_next_;
+        uint32_t i = stage_next_;
+        if (c_.disk_staging > 1) {
+          auto stage_busy = [&](int32_t st) {
+            for (const Read& rd : reads)
+              if (rd.stage == st) return true;
+            return false;
+          };
+          uint32_t best_free = c_.disk_staging;
+          uint32_t best_cached = c_.disk_staging;
+          uint32_t best_ev_wait = c_.disk_staging;
+          for (uint32_t off = 0; off < c_.disk_staging; ++off) {
+            const uint32_t cand = (stage_next_ + off) % c_.disk_staging;
+            if (stage_busy(int32_t(c_.blocks + cand))) continue;
+            const bool cached = spec && cached_stages_[cand] != kNone;
+            const bool ev_done = !stage_ev_[cand] || t_->done(stage_ev_[cand]);
+            if (!cached && ev_done) {
+              best_free = cand;
+              break;
+            }
+            if (!cached && best_ev_wait == c_.disk_staging) best_ev_wait = cand;
+            if (best_cached == c_.disk_staging) best_cached = cand;
+          }
+          if (best_free < c_.disk_staging) i = best_free;
+          else if (best_ev_wait < c_.disk_staging) i = best_ev_wait;
+          else if (best_cached < c_.disk_staging) i = best_cached;
+        }
         stage_next_ = (i + 1) % c_.disk_staging;
         if (spec && cached_stages_[i] != kNone) {
           t_->sync(DgTransport::kDem);

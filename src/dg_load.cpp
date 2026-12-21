@@ -676,43 +676,54 @@ void DgBlockAlloc::run() {
   std::vector<uint8_t> done(n, 0);
   std::vector<std::thread> pool;
   pool.reserve(workers);
-  for (size_t w = 0; w < workers; ++w) {
-    pool.emplace_back([&] {
-      for (;;) {
-        const size_t c = next.fetch_add(1, std::memory_order_relaxed);
-        if (c >= n) break;
-        const bool is_failed = failed_.load(std::memory_order_acquire);
-        if (is_failed) {
-          if (c >= failed_at.load(std::memory_order_acquire)) break;
-        } else if (cancel_.load(std::memory_order_acquire)) {
-          break;
-        }
-        void* p = nullptr;
-        try {
-          p = alloc_(c, counts_[c] * stride_);
-        } catch (...) {
-          std::lock_guard<std::mutex> lk(mu_);
-          const size_t prev_fail = failed_at.load(std::memory_order_relaxed);
-          if (c < prev_fail) {
-            failed_at.store(c, std::memory_order_release);
-            error_ = std::current_exception();
+  try {
+    for (size_t w = 0; w < workers; ++w) {
+      pool.emplace_back([&] {
+        for (;;) {
+          const size_t c = next.fetch_add(1, std::memory_order_relaxed);
+          if (c >= n) break;
+          const bool is_failed = failed_.load(std::memory_order_acquire);
+          if (is_failed) {
+            if (c >= failed_at.load(std::memory_order_acquire)) break;
+          } else if (cancel_.load(std::memory_order_acquire)) {
+            break;
           }
-          failed_.store(true, std::memory_order_release);
-          cancel_.store(true, std::memory_order_release);
+          void* p = nullptr;
+          try {
+            p = alloc_(c, counts_[c] * stride_);
+          } catch (...) {
+            std::lock_guard<std::mutex> lk(mu_);
+            const size_t prev_fail = failed_at.load(std::memory_order_relaxed);
+            if (c < prev_fail) {
+              failed_at.store(c, std::memory_order_release);
+              error_ = std::current_exception();
+            }
+            failed_.store(true, std::memory_order_release);
+            cancel_.store(true, std::memory_order_release);
+            if (notify_) notify_();
+            break;
+          }
+          std::lock_guard<std::mutex> lk(mu_);
+          ptrs_[c] = p;
+          done[c] = 1;
+          size_t r = ready_.load(std::memory_order_relaxed);
+          while (r < n && done[r]) ++r;
+          ready_.store(r, std::memory_order_release);
           if (notify_) notify_();
-          break;
         }
-        std::lock_guard<std::mutex> lk(mu_);
-        ptrs_[c] = p;
-        done[c] = 1;
-        size_t r = ready_.load(std::memory_order_relaxed);
-        while (r < n && done[r]) ++r;
-        ready_.store(r, std::memory_order_release);
-        if (notify_) notify_();
-      }
-    });
+      });
+    }
+  } catch (...) {
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      if (!error_) error_ = std::current_exception();
+      failed_.store(true, std::memory_order_release);
+      cancel_.store(true, std::memory_order_release);
+      if (notify_) notify_();
+    }
   }
-  for (auto& t : pool) t.join();
+  for (auto& t : pool)
+    if (t.joinable()) t.join();
   const size_t r = ready_.load(std::memory_order_acquire);
   for (size_t c = r; c < n; ++c) {
     if (ptrs_[c]) {
