@@ -244,3 +244,5 @@ ss.h-sha256 9a044cb99d0e9138737e9a4fdeaa4a2cb372bf335c34f9cb1ab20164be8e1fed
 ss.h-sha256 47619b31a623d4376cf16f9dbdb5cd2953be91a15a1674bba6606b512f0c980b
 # prediction admission default (comments only: DG_PF_LEGACY defaults to 0, the measured SS_DG_PF_ADMIT admission; 1 = the previous one)
 ss.h-sha256 e1111150f4ab1455e58dfdec65f01253787eadcc612c87f1190d5a899f7addfd
+# layer leases (additive: ss_dg_reserve_ring / return_ring / lease_layer_sized / enqueue_lease_wait / release_layer / ring_plan_sized, ss_dg_lease / ss_dg_ring_sizing, SS_DG_LAYER_LEASE / SS_DG_MAX_LEASES / SS_DG_LEASE_ALL; ss_dg_stats lease_* appended after landing_aborted_chunks, read through ss_stats_dg_sized)
+ss.h-sha256 d174913e10a0968254a5c362a05ede7c154218c250322baecae58370ddf4674b
