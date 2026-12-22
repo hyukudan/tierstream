@@ -8626,6 +8626,107 @@ TEST(dg_uma_hotpin_prefill_ring_deferred_admit) {
   CHECK(r.v.what.empty());
 }
 
+TEST(dg_prefill_ring_landing_commit_admit) {
+  // P0-1 regression: prefill_ring + prefill_promote_max + landing bank + HotPin in-place deferred admission.
+  // When a deferred miss is served from a landing block, commit_admit falls back to place_units(kNone, ...).
+  // It must not call promote_prompt(kNone, ...) and must not tag the accepted unit as prefill-transient.
+  const auto disk = land_disk();
+  ResRig r({24, 24, 24}, 24, 8, 8, true, &disk, 4, 3, 0, [](DgConfig& c) {
+    c.prefill_ring = c.hotpin = c.scored_auto = c.clean_evict = c.file_backed = true;
+    c.prefill_promote_max = 4;
+    c.prefill_hot_protect_pct = 100;
+    c.landing_blocks = 2;
+    c.landing_ttl = 4;
+  });
+  r.t->set_eager(true);
+  const int32_t land_id = 12;  // layer 1, unit 12 (key 36) is on file
+  const uint32_t k12 = r.core->key(1, 12);
+  CHECK(r.core->home(k12) == DgCore::Home::File);
+  r.core->prefetch_landings(1, &land_id, 1);
+  r.core->set_deferred(true);
+  r.core->begin_token(++r.seq);
+  serve_layer(r, 1, {12});
+  r.core->end_token({});
+  // Must still be commit-able without crashing via promote_prompt(kNone).
+  ts_dg_unit accepted[] = {{1, 12}};
+  r.core->commit_admit(accepted, 1, {});
+  CHECK(r.core->home(k12) == DgCore::Home::Device);
+  CHECK(r.core->slot_of(k12) >= 0);
+  r.verify();
+  CHECK(r.v.what.empty());
+
+  // Accepted unit must NOT be tagged prefill-transient or evicted at the next end_token boundary.
+  r.core->begin_token(++r.seq);
+  serve_layer(r, 0, {0});
+  r.core->end_token({});
+  CHECK(r.core->home(k12) == DgCore::Home::Device);
+  CHECK(r.core->slot_of(k12) >= 0);
+  r.verify();
+  CHECK(r.v.what.empty());
+}
+
+TEST(dg_prefill_ring_deferred_commit_not_prefill) {
+  // P0-1 regression: prefill_ring + prefill_promote_max + commit_admit WITHOUT in-place admission
+  // (hotpin = false -> spec_in_place_ = false -> commit_admit calls place_units(kNone, accepted, kept)).
+  // Accepted units must NOT crash promote_prompt and must NOT be tagged prefill or dropped at end_token.
+  const auto disk = land_disk();
+  ResRig r({24, 24, 24}, 24, 8, 8, true, &disk, 4, 3, 0, [](DgConfig& c) {
+    c.prefill_ring = true;
+    c.hotpin = false;
+    c.prefill_promote_max = 4;
+    c.prefill_hot_protect_pct = 100;
+  });
+  r.t->set_eager(true);
+  r.core->set_deferred(true);
+  const uint32_t k12 = r.core->key(1, 12);
+  const uint32_t k13 = r.core->key(1, 13);
+  r.core->begin_token(++r.seq);
+  serve_layer(r, 1, {12, 13});
+  r.core->end_token({});
+  CHECK(r.core->home(k12) == DgCore::Home::File);
+  CHECK(r.core->home(k13) == DgCore::Home::File);
+
+  ts_dg_unit accepted[] = {{1, 12}};
+  r.core->commit_admit(accepted, 1, {});
+  CHECK(r.core->home(k12) == DgCore::Home::Device);
+  CHECK(r.core->slot_of(k12) >= 0);
+  CHECK(r.core->home(k13) == DgCore::Home::File);
+  r.verify();
+  CHECK(r.v.what.empty());
+
+  // Next end_token (even without touching k12) must NOT reclaim k12 as a prompt-transient unit.
+  r.core->begin_token(++r.seq);
+  serve_layer(r, 0, {0});
+  r.core->end_token({});
+  CHECK(r.core->home(k12) == DgCore::Home::Device);
+  CHECK(r.core->slot_of(k12) >= 0);
+  r.verify();
+  CHECK(r.v.what.empty());
+}
+
+TEST(dg_landing_sweep_protects_upcoming_layers) {
+  // P1-10 regression: advancing make_resident from layer 0 to layer 1 ages layer 0's landings,
+  // NOT upcoming layer 2's landings.
+  const auto disk = land_disk();
+  ResRig r({24, 24, 24}, 24, 8, 8, false, &disk, 4, 3, 0u, land_tweak(2, 4));
+  r.t->set_eager(true);
+  const int32_t l2_ids[] = {12, 13};
+  r.core->prefetch_landings(2, l2_ids, 2);
+  CHECK_EQ(r.core->landing_free(), 0u);
+  r.core->make_resident(0, {0}, {});
+  r.core->make_resident(1, {0}, {});
+  // Layer 2 is upcoming (ahead of sweep 0 -> 1), so its landings must stay unaged and NOT be evicted.
+  const int32_t l2_extra = 14;
+  CHECK(r.core->home(r.core->key(2, 14)) == DgCore::Home::File);
+  r.core->prefetch_landings(2, &l2_extra, 1);
+  CHECK_EQ(r.core->stats().landing_expired, 0u);
+  CHECK_EQ(r.core->stats().landing_dropped_full, 1u);
+  CHECK(r.core->home(r.core->key(2, 12)) == DgCore::Home::Landed);
+  CHECK(r.core->home(r.core->key(2, 13)) == DgCore::Home::Landed);
+  r.verify();
+  CHECK(r.v.what.empty());
+}
+
 TEST(dg_pcie_full_duplex_and_dirty_upload) {
   // 1. Full-duplex kD2h omits the false kDem -> kD2h post_ready_ev_ Record/Wait barrier.
   {
