@@ -515,6 +515,26 @@ class DeviceTransport final : public DgTransport {
         write_entry(kDem, k, t[k]);
       }
   }
+  // Layer leases: UMA transport has no DMA streams, so ring copies and map uploads complete on the host before
+  // lease_layer returns. Release synchronizes the caller's HIP stream before the slot or map buffer can be reused.
+  void record_on(void*, void* stream) override {
+    if (stream) ck(hipStreamSynchronize(static_cast<hipStream_t>(stream)), "hipStreamSynchronize (release)");
+  }
+  void set_lease_maps(int32_t* dev, int32_t* pin, uint32_t stride) {
+    lease_dev_ = dev;
+    lease_pin_ = pin;
+    lease_stride_ = stride;
+  }
+  void upload_lease_map(uint32_t index, const int32_t* map, uint32_t n) override {
+    require(lease_dev_ && index < DgCore::kMaxLeases && n <= lease_stride_, SS_E_BACKEND,
+            "device-gated: lease map buffers missing or too small");
+    int32_t* dst = lease_dev_ + size_t(index) * lease_stride_;
+    for (uint32_t i = 0; i < n; ++i)
+      dg_store_release(reinterpret_cast<uint32_t*>(dst + i), uint32_t(map[i]));
+    payload_written();
+  }
+  int32_t* lease_map_dev(uint32_t index) const { return lease_dev_ + size_t(index) * lease_stride_; }
+  bool has_lease_maps() const { return lease_dev_ != nullptr; }
 
 #else
   void* event_create() override {
@@ -626,12 +646,12 @@ class DeviceTransport final : public DgTransport {
   bool full_duplex_ce_ = false;
   std::atomic<uint64_t> batch_h2d_fallbacks_{0};
   std::atomic<uint64_t> batch_d2h_fallbacks_{0};
+  cudaEvent_t lease_ev_[DgCore::kMaxLeases] = {};
 #endif
   bool flush_ready_ = false;
   int32_t* lease_dev_ = nullptr;  // layer leases: kMaxLeases maps of lease_stride_ entries (device, pinned staging)
   int32_t* lease_pin_ = nullptr;
   uint32_t lease_stride_ = 0;
-  cudaEvent_t lease_ev_[DgCore::kMaxLeases] = {};
 };
 
 #ifndef TS_DG_HIP
@@ -896,11 +916,16 @@ class DeviceDgCtx final : public DgCtx {
       uint32_t stride = 1;
       for (uint32_t g = 0; g < core_->gated(); ++g) stride = std::max(stride, core_->units(g));
       const uint64_t bytes = uint64_t(DgCore::kMaxLeases) * stride * 4;
+#ifdef TS_DG_HIP
+      charges_.charge(SS_BUDGET_DEVICE, "dg lease maps", bytes);
+      mapped_alloc(reinterpret_cast<void**>(&lease_dev_), size_t(bytes), coherent, "HIP lease maps");
+#else
       charges_.charge(SS_BUDGET_DEVICE, "dg lease maps", bytes);
       charges_.charge(SS_BUDGET_PINNED, "dg lease map staging", bytes);
       ck(cudaMalloc(reinterpret_cast<void**>(&lease_dev_), size_t(bytes)), "cudaMalloc (lease maps)");
       ck(cudaHostAlloc(reinterpret_cast<void**>(&lease_pin_), size_t(bytes), cudaHostAllocPortable),
          "cudaHostAlloc (lease map staging)");
+#endif
       transport_->set_lease_maps(lease_dev_, lease_pin_, stride);
     }
     uint32_t evicted = 0;
@@ -941,9 +966,13 @@ class DeviceDgCtx final : public DgCtx {
     require(stream != nullptr, SS_E_INVALID, "ss_dg_enqueue_lease_wait: null stream");
     require(lease >= 0 && core_->lease_active(uint32_t(lease)), SS_E_INVALID,
             "ss_dg_enqueue_lease_wait: not an active lease");
+#ifdef TS_DG_HIP
+    (void)stream;  // UMA transport completes ring copies and map uploads before lease_layer returns.
+#else
     // (the lease's ready event: the core records it at every lease of this id)
     ck(cudaStreamWaitEvent(static_cast<cudaStream_t>(stream), static_cast<cudaEvent_t>(core_->lease_ready(uint32_t(lease))), 0),
        "cudaStreamWaitEvent (lease)");
+#endif
   }
   void release_layer(int lease, void* stream) override {
     require(!in_token_, SS_E_INVALID, "ss_dg_release_layer: between tokens only");
@@ -2967,6 +2996,10 @@ class DeviceDgCtx final : public DgCtx {
     for (void* c : chunks_) o_.direct_io ? io_free(c, size_t(x_.host_stride)) : (void)hipHostFree(c);
     if (staging_) o_.direct_io ? io_free(staging_, size_t(x_.staging_bytes)) : (void)hipHostFree(staging_);
     if (gts_h_) (void)hipHostFree(gts_h_);
+    if (lease_dev_) (void)hipHostFree(lease_dev_);
+    if (lease_pin_) (void)hipHostFree(lease_pin_);
+    lease_dev_ = nullptr;
+    lease_pin_ = nullptr;
 #else
     for (char* a : arena_) cudaFree(a);
     arena_.clear();
