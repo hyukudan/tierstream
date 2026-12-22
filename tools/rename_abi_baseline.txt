@@ -242,3 +242,5 @@ ss.h-sha256 ed740461198fc8eb3e5de6b1580ab2538875be4df435b4c3f917364301ec3ea2
 ss.h-sha256 9a044cb99d0e9138737e9a4fdeaa4a2cb372bf335c34f9cb1ab20164be8e1fed
 # Transient prefill and landing consumption documentation only
 ss.h-sha256 47619b31a623d4376cf16f9dbdb5cd2953be91a15a1674bba6606b512f0c980b
+# prediction admission default (comments only: DG_PF_LEGACY defaults to 0, the measured SS_DG_PF_ADMIT admission; 1 = the previous one)
+ss.h-sha256 e1111150f4ab1455e58dfdec65f01253787eadcc612c87f1190d5a899f7addfd

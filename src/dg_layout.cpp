@@ -451,7 +451,7 @@ DgLayout dg_layout(const Desc& d, const Plan& p, const ss_options& o) {
     if (env_count("DG_PREFILL_HOT_PROTECT_PCT", 100, &n)) x.prefill_hot_protect_pct = uint32_t(n);
   }
   x.hotpin = x.disk_tier && x.scored && env_flag("DG_HOTPIN", true);
-  x.pf_legacy = env_flag("DG_PF_LEGACY", true);  // the previous admission until measured
+  x.pf_legacy = env_flag("DG_PF_LEGACY", false);  // the new admission (measured not slower); 1 = the previous one
   x.staging_bytes = hb.staging;
   x.mapped_bytes = hb.mapped;
   // The planner includes pageable bounce space in the host envelope. Also
