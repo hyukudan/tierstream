@@ -694,10 +694,9 @@ void DgBlockAlloc::run() {
           } catch (...) {
             std::lock_guard<std::mutex> lk(mu_);
             const size_t prev_fail = failed_at.load(std::memory_order_relaxed);
-            if (c < prev_fail) {
-              failed_at.store(c, std::memory_order_release);
-              error_ = std::current_exception();
-            }
+            if (c < prev_fail) failed_at.store(c, std::memory_order_release);
+            // Publish error_ strictly once before failed_ turns true so lock-free error() cannot race.
+            if (!error_) error_ = std::current_exception();
             failed_.store(true, std::memory_order_release);
             cancel_.store(true, std::memory_order_release);
             if (notify_) notify_();
