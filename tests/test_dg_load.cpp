@@ -1394,7 +1394,8 @@ TEST(dg_failure_report_and_module_loading) {
   CHECK_EQ(offsetof(ss_dg_stats, expert_d2h_bytes), offsetof(ss_dg_stats, free_host_blocks) + 8);
   CHECK_EQ(offsetof(ss_dg_stats, landing_pruned), offsetof(ss_dg_stats, expert_d2h_bytes) + 8);
   CHECK_EQ(offsetof(ss_dg_stats, landing_aborted_chunks), offsetof(ss_dg_stats, landing_pruned) + 8);
-  CHECK_EQ(sizeof(ss_dg_stats), offsetof(ss_dg_stats, landing_aborted_chunks) + 8);
+  CHECK_EQ(offsetof(ss_dg_stats, lease_reserves), offsetof(ss_dg_stats, landing_aborted_chunks) + 8);
+  CHECK_EQ(sizeof(ss_dg_stats), offsetof(ss_dg_stats, lease_ns) + 8);
   CHECK_EQ(offsetof(ss_dg_device_view, tier_of), offsetof(ss_dg_device_view, absent_err) + sizeof(void*));
   ss_dg_stats z{};
   CHECK_EQ(z.cuda_module_loading, 0u);  // 0 = unknown (a non-CUDA context, or a driver that does not say)
