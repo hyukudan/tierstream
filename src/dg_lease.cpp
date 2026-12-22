@@ -392,7 +392,7 @@ DgCore::LeaseResult DgCore::lease_layer(uint32_t g, const std::vector<uint32_t>&
       const int32_t stage = int32_t(c_.blocks + si);
       void* h = nullptr;
       try {
-        h = t_->read_unit_begin(k, stage);
+        h = t_->read_slot_begin(k, stage, r.slot);
       } catch (...) {
         io_error = true;
         throw;

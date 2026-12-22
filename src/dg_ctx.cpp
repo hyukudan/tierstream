@@ -955,7 +955,11 @@ class DeviceDgCtx final : public DgCtx {
     out->n_units = core_->units(uint32_t(g));
     out->map_dev = transport_->lease_map_dev(r.index);
     out->map_host = r.map;
+#ifdef TS_DG_HIP
+    out->ready_event = nullptr;  // UMA transport completes ring copies and map uploads before lease_layer returns.
+#else
     out->ready_event = r.ready;
+#endif
     out->leased = r.leased;
     out->resident = r.resident;
     out->ring_hits = r.hits;
