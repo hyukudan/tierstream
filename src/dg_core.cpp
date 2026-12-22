@@ -827,9 +827,14 @@ void DgCore::prefetch_landings(int g, const int32_t* ids, int n) {
 
 void DgCore::enqueue_landing(uint32_t k) {
   Entry& x = e_[k];
-  if (free_lands_.empty() && c_.landing_ttl > 1 && oldest_ != kNone && e_[oldest_].land_age) {
-    unland(oldest_);
-    ++st_.landing_expired;
+  if (free_lands_.empty() && c_.landing_ttl > 1) {
+    for (uint32_t cand = oldest_; cand != kNone; cand = e_[cand].newer) {
+      if (e_[cand].home == Home::Landed && e_[cand].land_age) {
+        unland(cand);
+        ++st_.landing_expired;
+        break;
+      }
+    }
   }
   if (free_lands_.empty()) {
     ++st_.landing_dropped_full;

@@ -506,7 +506,8 @@ between tokens, within a budget the engine chooses.
   any holds. It uses surviving bank, staging, landing or pinned bytes first. An overwritten file payload can
   require another read. No extra unit storage is reserved. The next token, reset, placement round,
   make-resident call or disable expires pending candidates. Hits still affect recency. Disable with
-  `ts_dg_set_deferred_admit(ctx, 0)` to restore the open-time mode. Transient prefill rings are unsupported.
+  `ts_dg_set_deferred_admit(ctx, 0)` to restore the open-time mode. Transient prefill rings are skipped automatically
+  on cross-layer deferred-admission batches (`g == kNone`).
   `ts_dg_get_admit_stats` reports cumulative distinct misses per token, commits, discards and file payload reuse.
 - **Gates (CPU).** Seeded rankings check the exact moves, hysteresis (9 against 10 does not move), decay without
   exports (no churn), `max_units`, `budget_bytes`, kept units, a device below its share, clean-copy demotions, and the
